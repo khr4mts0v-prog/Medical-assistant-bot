@@ -84,6 +84,13 @@ class AssistantChatGapTests(unittest.TestCase):
     def test_summary_request_routes_to_analysis(self):
         self.assertTrue(assistant._needs_ai_analysis("Дай краткую сводку по УЗИ Саши"))
 
+    def test_short_patient_overview_request_uses_full_archive_summary_mode(self):
+        self.assertTrue(assistant._is_patient_overview_request("Что по Саше?", ["Саша"]))
+        self.assertTrue(assistant._is_patient_overview_request("Ну что по Олегу?", ["Олег"]))
+        self.assertFalse(assistant._is_patient_overview_request("Что по Саше с лечением?", ["Саша"]))
+        self.assertFalse(assistant._is_patient_overview_request("Что по Саше?", ["Олег", "Саша"]))
+        self.assertFalse(assistant._is_patient_overview_request("Что по Саше?", []))
+
     def test_brief_summary_is_distinct_from_full_history_request(self):
         self.assertTrue(assistant._is_brief_summary_request("Дай краткую сводку по всем пациентам"))
         self.assertTrue(assistant._is_brief_summary_request("Сделай сводку по Олегу"))
@@ -229,6 +236,23 @@ class AssistantChatGapTests(unittest.TestCase):
     def test_registered_oleg_matches_genitive_form(self):
         records = [{"name": "Олег", "aliases": ["Олег"]}]
         self.assertEqual(assistant._mentioned_people(records, "А что у Олега?"), ["Олег"])
+
+    def test_registered_oleg_matches_dative_form_for_explicit_memory_command(self):
+        records = [{"name": "Храмцов Олег Михайлович", "aliases": []}]
+        self.assertEqual(
+            assistant._mentioned_people(records, "Запиши Олегу в память аллергию на кошек"),
+            ["Храмцов Олег Михайлович"],
+        )
+
+    def test_patient_name_resolution_does_not_use_loose_four_character_prefixes(self):
+        records = [
+            {"name": "Олег", "aliases": []},
+            {"name": "Олегий", "aliases": []},
+        ]
+        self.assertEqual(
+            assistant._mentioned_people(records, "Запиши Олегу в память аллергию на кошек"),
+            ["Олег"],
+        )
 
     def test_sashka_forms_match_registered_alexander_and_full_name(self):
         full_name = "Храмцов Александр Михайлович"

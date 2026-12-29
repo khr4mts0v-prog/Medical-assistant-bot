@@ -29,7 +29,7 @@ jobs:
         continue-on-error: true
       - name: Show npm version provided by setup-node
         run: npm --version
-      - run: npm install --no-package-lock --no-audit --no-fund --legacy-peer-deps
+      - run: npm ci --no-audit --no-fund --legacy-peer-deps
         working-directory: frontend
       - run: npm run build
         working-directory: frontend

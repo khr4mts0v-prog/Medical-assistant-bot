@@ -1049,3 +1049,8 @@ body{overflow-x:hidden}
 .smart-document-copy strong{overflow-wrap:anywhere}
 .smart-document .smart-document-open{display:inline-flex;align-items:center;gap:3px;flex:0 0 auto}
 @media(max-width:480px){.home-react-file-picker{min-height:94px;padding:17px}.home-react-file-picker-copy strong{font-size:17px}.patient-document-button{gap:10px;padding:13px}.patient-document-button .archive-document-icon{flex-basis:40px;width:40px;height:40px}.patient-document-title strong{font-size:15px}.smart-document{align-items:flex-start;flex-wrap:wrap}.smart-document .smart-document-open{margin-left:54px}}
+
+/* Inbox rows are fully actionable; the selection checkbox remains independent. */
+.inbox-react-document-clickable{cursor:pointer;transition:background .15s ease,box-shadow .15s ease}
+.inbox-react-document-clickable:hover,.inbox-react-document-clickable:focus-visible{background:var(--surface-soft,#f5f8ff);box-shadow:inset 0 0 0 2px var(--accent,#2f6fdd);outline:none}
+.inbox-react-document-clickable .button-link{pointer-events:none}

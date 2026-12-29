@@ -24,11 +24,10 @@ class TestPatientSelectionApi:
             patch("tenancy.is_demo_family", return_value=False),
             patch("database.patients", return_value=["Олег", "Саша"]),
             patch("database.patient_records", return_value=[{"name": "Олег", "aliases": ["Олег"]}, {"name": "Саша", "aliases": ["Саша"]}]),
-            patch("ai_consent.get", return_value={"granted": True}),
             patch("assistant_routes.provider_config", return_value=("test", "test-token", "https://example.invalid", "test-model", "test-key")),
             patch("ai_trace_log.start", return_value="test-trace"),
             patch("ai_trace_log.emit"),
-            patch("ai_trace_log.emit_full"),
+            patch("ai_trace_log.emit_protected"),
             patch("ai_interaction_log.record"),
             patch("patient_memory.get_snapshot", return_value={"patient": "Олег"}),
             patch("patient_memory.to_context", return_value="MEMORY_OLEG_ONLY"),
@@ -53,7 +52,7 @@ class TestPatientSelectionApi:
             response = self.client.post("/api/intelligent-search", json={
                 "query": "Мой рост 170 см, вешу примерно 97 кг", "family_id": 1,
                 "patient_scope": "Олег", "document_selection_mode": False,
-                "selected_document_ids": [], "consent": False,
+                "selected_document_ids": [],
             })
         assert response.status_code == 200, response.text
         payload = response.json()
@@ -68,7 +67,7 @@ class TestPatientSelectionApi:
              patch("assistant_routes.chat_completion") as completion:
             response = self.client.post("/api/intelligent-search", json={
                 "query": "Мой рост 170 см, вешу примерно 97 кг", "family_id": 1,
-                "document_selection_mode": False, "selected_document_ids": [], "consent": False,
+                "document_selection_mode": False, "selected_document_ids": [],
             })
         assert response.status_code == 200, response.text
         payload = response.json()
@@ -104,7 +103,7 @@ class TestPatientSelectionApi:
              patch("assistant_routes._retrieve") as retrieve:
             response = self.client.post("/api/intelligent-search", json={
                 "query": "Что можешь рассказать о Марии?", "family_id": 1,
-                "document_selection_mode": False, "selected_document_ids": [], "consent": False,
+                "document_selection_mode": False, "selected_document_ids": [],
             })
         assert response.status_code == 200, response.text
         payload = response.json()
@@ -124,7 +123,7 @@ class TestPatientSelectionApi:
             with patch("assistant_routes.chat_completion", return_value='{"answer":"Проверенный ответ","missing_documents":[],"limitations":[],"data_completeness":"partial","memory_updates":[]}'):
                 response = self.client.post("/api/intelligent-search", json={
                     "query": "Сравни анализы Саши", "family_id": 1, "patient_scope": "Олег",
-                    "document_selection_mode": True, "selected_document_ids": [10, 11], "consent": False,
+                    "document_selection_mode": True, "selected_document_ids": [10, 11],
                     "conversation": [{"question": "Что у Саши?", "answer": "SASHA_PRIOR_ANSWER_MUST_NOT_LEAK"}],
                 })
         assert response.status_code == 200, response.text
@@ -142,6 +141,26 @@ class TestPatientSelectionApi:
         assert "MEMORY_OLEG_ONLY" in kwargs["memory_context"]
         assert "Саша" not in kwargs["memory_context"]
 
+    def test_short_patient_overview_retrieves_patient_documents_not_memory_only(self):
+        captured = []
+        def retrieve(fid, patient, plan, result_limit=15):
+            captured.append((patient, dict(plan), result_limit))
+            return [self.sasha_mri] if patient == "Саша" else []
+
+        with patch("assistant_routes._planner", return_value={"search_terms": [], "document_types": [], "allow_full_history": False}), \
+             patch("assistant_routes._retrieve", side_effect=retrieve), \
+             patch("assistant_routes.chat_completion", return_value='{"answer":"В архиве есть МРТ Саши.","missing_documents":[],"limitations":[],"data_completeness":"partial","memory_updates":[]}'):
+            response = self.client.post("/api/intelligent-search", json={
+                "query": "Что по Саше?", "family_id": 1,
+                "document_selection_mode": False, "selected_document_ids": [],
+            })
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert [doc["id"] for doc in payload["documents"]] == [20]
+        assert captured and captured[0][0] == "Саша"
+        assert captured[0][1]["allow_full_history"] is True
+        assert captured[0][2] is None
+
     def test_unscoped_family_summary_still_retrieves_multiple_patients(self):
         family_rows = [self.oleg_cbc, self.sasha_mri]
         with patch("assistant_routes._planner", return_value={"search_terms": [], "document_types": [], "allow_full_history": True}), \
@@ -150,7 +169,7 @@ class TestPatientSelectionApi:
              patch("assistant_routes.chat_completion", return_value='{"answer":"Семейная сводка","missing_documents":[],"limitations":[],"data_completeness":"partial","memory_updates":[]}'):
             response = self.client.post("/api/intelligent-search", json={
                 "query": "Сделай сводку по всем пациентам", "family_id": 1,
-                "document_selection_mode": False, "selected_document_ids": [], "consent": False,
+                "document_selection_mode": False, "selected_document_ids": [],
             })
         assert response.status_code == 200, response.text
         assert {doc["patient"] for doc in response.json()["documents"]} == {"Олег", "Саша"}
@@ -161,7 +180,7 @@ class TestPatientSelectionApi:
         with patch("database.get_documents_by_ids", return_value=[self.sasha_mri]):
             response = self.client.post("/api/intelligent-search", json={
                 "query": "Сравни документы", "family_id": 1, "patient_scope": "Олег",
-                "document_selection_mode": True, "selected_document_ids": [20], "consent": False,
+                "document_selection_mode": True, "selected_document_ids": [20],
             })
         assert response.status_code == 400
         assert "не принадлежат выбранному пациенту" in response.json()["detail"]
@@ -169,7 +188,7 @@ class TestPatientSelectionApi:
     def test_selected_mode_rejects_non_integer_document_ids(self):
         response = self.client.post("/api/intelligent-search", json={
             "query": "Сравни документы", "family_id": 1, "patient_scope": "Олег",
-            "document_selection_mode": True, "selected_document_ids": [10.5], "consent": False,
+            "document_selection_mode": True, "selected_document_ids": [10.5],
         })
         assert response.status_code == 400
         assert "Некорректный список" in response.json()["detail"]
@@ -178,7 +197,7 @@ class TestPatientSelectionApi:
         for selected_ids, expected in [([], "Отметьте хотя бы один"), (list(range(1, 42)), "не более 40")]:
             response = self.client.post("/api/intelligent-search", json={
                 "query": "Сравни документы", "family_id": 1, "patient_scope": "Олег",
-                "document_selection_mode": True, "selected_document_ids": selected_ids, "consent": False,
+                "document_selection_mode": True, "selected_document_ids": selected_ids,
             })
             assert response.status_code == 400
             assert expected in response.json()["detail"]
@@ -199,7 +218,7 @@ class TestPatientSelectionApi:
              patch("assistant_routes.chat_completion", return_value='{"answer":"Сравнение готово","missing_documents":[],"limitations":[],"data_completeness":"sufficient","memory_updates":[]}'):
             response = self.client.post("/api/intelligent-search", json={
                 "query": "Сравни показатели крови Саши и Олега", "family_id": 1,
-                "document_selection_mode": False, "selected_document_ids": [], "consent": False,
+                "document_selection_mode": False, "selected_document_ids": [],
             })
         assert response.status_code == 200, response.text
         selected = answer.call_args.args[2]
@@ -215,7 +234,7 @@ class TestPatientSelectionApi:
         response = self.client.post("/api/intelligent-search", json={
             "query": "Сравни показатели крови Саши и Олега", "family_id": 1,
             "patient_scope": "Олег", "document_selection_mode": False,
-            "selected_document_ids": [], "consent": False,
+            "selected_document_ids": [],
         })
         assert response.status_code == 400
         assert "общего семейного чата" in response.json()["error"]

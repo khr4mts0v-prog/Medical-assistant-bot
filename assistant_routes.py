@@ -1,7 +1,8 @@
 """AI-assisted archive search for the authenticated web archive.
 
 The LLM plans retrieval; all patient/family filtering and database access stay local.
-Only bounded, relevant OCR excerpts are sent to the configured provider after explicit consent.
+Only bounded, relevant OCR excerpts are sent to the configured provider, after
+mandatory local de-identification (Stage 0); no consent gate exists.
 """
 import html
 import json
@@ -18,12 +19,95 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 import database as db
 import tenancy
-import ai_consent
-from ai_provider import answer_archive_question, chat_completion, provider_config, sanitize_model_text
+from ai_provider import answer_archive_question, chat_completion, provider_config, sanitize_model_text, CLINICAL_RESPONSE_POLICY
 import patient_memory
 import ai_interaction_log
 import ai_trace_log
 from document_references import discover_referenced_documents
+
+
+def _trace_protected_safe(trace_id, stage, **fields):
+    """Best-effort encrypted-at-rest trace write; never falls back to plaintext."""
+    if not trace_id:
+        return False
+    try:
+        ai_trace_log.emit_protected(trace_id, stage, **fields)
+        return True
+    except Exception:
+        # ai_trace_log writes a metadata-only failure marker; never persist
+        # trace content into the ordinary log as a fallback.
+        return False
+
+
+class _PatientMemoryInputError(Exception):
+    pass
+
+
+async def _patient_memory_payload(request: Request) -> dict:
+    """Read the patient-memory mutation payload from JSON or form data.
+
+    The HTML editor submits urlencoded/multipart form fields, while in-page
+    (SPA) actions may submit JSON. Both shapes must reach the same validation
+    path so a JSON client never receives raw FastAPI 422 bodies.
+    """
+    content_type = (request.headers.get("content-type") or "").casefold()
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "Некорректный JSON-запрос")
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Некорректный запрос")
+        return {str(key): value for key, value in body.items()}
+    form = await request.form()
+    return {str(key): value for key, value in form.multi_items()}
+
+
+def _patient_memory_text(value, default: str = "") -> str:
+    if value is None:
+        return default
+    text = str(value).strip()
+    return text if text else default
+
+
+def _patient_memory_missing_fields(payload: dict, required: tuple) -> list:
+    missing = []
+    for key, label in required:
+        value = payload.get(key)
+        if value is None or str(value).strip() == "":
+            missing.append(label)
+    return missing
+
+
+def _patient_memory_validate(payload: dict, required: tuple, family_label: str = "архив", patient_label: str = "пациент"):
+    labels = dict(required)
+    missing = _patient_memory_missing_fields(payload, required)
+    if missing:
+        message = "Не указаны обязательные поля: " + ", ".join(missing) + "."
+        raise _PatientMemoryInputError(message)
+    try:
+        family_id = int(str(payload.get("family_id", "")).strip())
+    except (TypeError, ValueError):
+        raise _PatientMemoryInputError("Не указан семейный архив.")
+    patient = _patient_memory_text(payload.get("patient"), "").strip()
+    if family_id <= 0:
+        raise _PatientMemoryInputError("Не указан семейный архив.")
+    if not patient:
+        raise _PatientMemoryInputError("Не указан пациент.")
+    return family_id, patient
+
+
+def _patient_memory_page_error(title: str, message: str, family_id: int = 0, patient: str = "", status: int = 400) -> HTMLResponse:
+    back = "/patient-memory"
+    if family_id and patient:
+        back = '/patient-memory?family_id=' + str(family_id) + '&patient=' + quote(patient, safe="")
+    return _page(
+        title,
+        '<div class="card"><p>' + html.escape(message) + '</p><p><a href="' + back + '">Вернуться к памяти</a></p></div>',
+        status,
+    )
+
+
 
 STOP_WORDS = {
     "что", "как", "когда", "где", "почему", "какой", "какая", "какие",
@@ -150,6 +234,17 @@ def _should_rebuild_brief_summary(question, previous_question="", followup=False
         followup and explicit_document_addition
         and _is_brief_summary_request(previous_question)
     )
+
+
+def _is_patient_overview_request(question, mentioned_people):
+    """Treat a short, unqualified 'что по [patient]?' as an archive overview request."""
+    if len(mentioned_people or []) != 1:
+        return False
+    q = " ".join(str(question or "").casefold().replace("ё", "е").split()).strip()
+    q = re.sub(r"[?!.,;:]+$", "", q).strip()
+    if len(q.split()) > 6 or ARCHIVE_INTENT_TERMS.search(q):
+        return False
+    return bool(re.fullmatch(r"(?:ну\s+|так\s+)?что\s+по\s+.+", q))
 
 
 _EXPLICIT_ADD_INTENT = re.compile(
@@ -597,6 +692,21 @@ def _looks_like_hypothetical_measurement(question):
     ))
 
 
+def _extract_explicit_allergy_fact(question):
+    """Extract a clearly commanded allergy fact; saving still requires confirmation."""
+    q = " ".join(str(question or "").casefold().replace("ё", "е").split())
+    if not _looks_like_explicit_memory_command(q) or not re.search(r"\bаллерг\w*\b", q):
+        return None
+    match = re.search(r"\bаллерг\w*\s+(?:на\s+)?(.+?)\s*$", q)
+    if not match:
+        return None
+    allergen = re.sub(r"[.!?]+$", "", match.group(1)).strip()
+    allergen = re.sub(r"^(?:в\s+память\s+)?", "", allergen).strip()
+    if not allergen or len(allergen) > 100:
+        return None
+    return {"memory_key": "allergy", "category": "note", "text": "Аллергия: " + allergen}
+
+
 def _extract_memory_measurements(question):
     """Extract plausible height/weight statements for a confirmation proposal, never an automatic write."""
     q = " ".join(str(question or "").casefold().replace("ё", "е").split())
@@ -762,7 +872,7 @@ def _parse_structured_answer(raw):
             "limitations": limits, "data_completeness": completeness, "memory_updates": updates}
 
 
-def _structured_archive_answer(question, patients, rows, history=None, memory_context="", trace_id=None):
+def _structured_archive_answer(question, patients, rows, history=None, memory_context="", trace_id=None, deid_scope=None):
     document_context = _context(rows)
     context = (
         "ПАМЯТЬ ПАЦИЕНТА, УЖЕ ПОДТВЕРЖДЁННАЯ ПОЛЬЗОВАТЕЛЕМ:\n" + str(memory_context or "")[:8500]
@@ -830,7 +940,8 @@ def _structured_archive_answer(question, patients, rows, history=None, memory_co
         "В missing_documents включай только конкретные документы, на которые есть явная ссылка в найденном OCR/заключении, но содержимое которых не передано, "
         "либо документ явно назван обязательным для полного понимания вывода. Не перечисляй документы, которые просто могут быть полезны вообще. "
         "Если есть конфликтующие результаты, назови оба источника и конфликт. Предыдущие вопросы и ответы используй только для понимания настоящего уточнения, "
-        "а не как доказательство медицинского факта."
+        "а не как доказательство медицинского факта. "
+        + CLINICAL_RESPONSE_POLICY
     )
     user = (
         "Пациент(ы): " + (", ".join(patients) or "семья") + "\n"
@@ -841,10 +952,22 @@ def _structured_archive_answer(question, patients, rows, history=None, memory_co
         + "\n\nТекущий вопрос: " + question
     )
     if trace_id:
-        ai_trace_log.emit_full(trace_id, "model.request", provider="configured_provider", system_prompt=system, user_prompt=user)
+        # Metadata-only; the raw prompt is never persisted pre-de-identification.
+        # The transport boundary records the encrypted sanitized outbound payload.
+        ai_trace_log.emit(trace_id, "model.request_metadata", provider="configured_provider",
+                          system_chars=len(system), user_chars=len(user))
+    if not deid_scope:
+        scope_people = [str(p) for p in (patients or []) if str(p or "").strip()]
+        if len(scope_people) == 1:
+            deid_scope = "patient:" + scope_people[0]
+        elif scope_people:
+            deid_scope = "patients:" + "|".join(sorted(dict.fromkeys(scope_people)))
+        else:
+            deid_scope = "archive"
     completion = chat_completion(
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         max_tokens=2400, temperature=0.1, timeout=90, return_metadata=True,
+        deid_scope=deid_scope, trace_id=trace_id, trace_stage="model",
     )
     if isinstance(completion, dict) and isinstance(completion.get("content"), str):
         raw = completion["content"]
@@ -854,8 +977,19 @@ def _structured_archive_answer(question, patients, rows, history=None, memory_co
         raw = completion
         metadata = {}
     if trace_id:
-        ai_trace_log.emit_full(trace_id, "model.raw_response", raw_response=raw)
-        ai_trace_log.emit(trace_id, "model.completion_metadata", **metadata)
+        if not metadata.get("_trace_emitted_by_transport"):
+            _trace_protected_safe(
+                trace_id, "model.request", provider=metadata.get("provider", "configured_provider"),
+                model=metadata.get("model"), sanitized_messages=metadata.get("sanitized_messages") or [],
+                deid_summary=metadata.get("deid_summary") or {},
+            )
+            _trace_protected_safe(
+                trace_id, "model.raw_response", provider=metadata.get("provider", "configured_provider"),
+                model=metadata.get("model"), raw_response=raw, processed_response=raw,
+            )
+        safe_metadata = {k: v for k, v in metadata.items()
+                         if k not in {"sanitized_messages", "deid_summary", "_trace_emitted_by_transport"}}
+        ai_trace_log.emit(trace_id, "model.completion_metadata", **safe_metadata)
     answer_data = _parse_structured_answer(raw)
     # Keep a stable schema even when a token limit leaves the JSON incomplete.
     answer_data.setdefault("missing_documents", [])
@@ -1323,7 +1457,7 @@ def _select_summary_documents(rows, patients, limit=None, requested_types=None, 
     return selected
 
 
-def _planner(question, token, trace_id=None):
+def _planner(question, token, trace_id=None, deid_scope=None):
     """Ask the configured provider for a strict retrieval plan; trace raw I/O for debugging."""
     prompt = (
         "Преобразуй вопрос пользователя в план поиска по локальному медицинскому архиву. "
@@ -1338,10 +1472,31 @@ def _planner(question, token, trace_id=None):
     )
     messages = [{"role": "system", "content": prompt}, {"role": "user", "content": question}]
     if trace_id:
-        ai_trace_log.emit_full(trace_id, "planner.request", provider="configured_provider", model_input=messages)
-    raw = chat_completion(messages, max_tokens=500, temperature=0, timeout=45)
+        ai_trace_log.emit(trace_id, "planner.request_metadata", provider="configured_provider",
+                          system_chars=len(prompt), user_chars=len(question))
+    completion = chat_completion(messages, max_tokens=500, temperature=0, timeout=45,
+                                 return_metadata=True, deid_scope=deid_scope or "archive",
+                                 trace_id=trace_id, trace_stage="planner")
+    if isinstance(completion, dict) and isinstance(completion.get("content"), str):
+        raw = completion["content"]
+        metadata = completion.get("metadata") if isinstance(completion.get("metadata"), dict) else {}
+    else:
+        raw = completion
+        metadata = {}
     if trace_id:
-        ai_trace_log.emit_full(trace_id, "planner.raw_response", raw_response=raw)
+        if not metadata.get("_trace_emitted_by_transport"):
+            _trace_protected_safe(
+                trace_id, "planner.request", provider=metadata.get("provider", "configured_provider"),
+                model=metadata.get("model"), sanitized_messages=metadata.get("sanitized_messages") or [],
+                deid_summary=metadata.get("deid_summary") or {},
+            )
+            _trace_protected_safe(
+                trace_id, "planner.raw_response", provider=metadata.get("provider", "configured_provider"),
+                model=metadata.get("model"), raw_response=raw, processed_response=raw,
+            )
+        safe_metadata = {k: v for k, v in metadata.items()
+                         if k not in {"sanitized_messages", "deid_summary", "_trace_emitted_by_transport"}}
+        ai_trace_log.emit(trace_id, "planner.completion_metadata", **safe_metadata)
     raw = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw, flags=re.I)
     plan = json.loads(raw)
     if not isinstance(plan, dict):
@@ -1632,104 +1787,284 @@ def install_assistant_routes(app, current_user, family_guard):
         return _page("Память пациента", body)
 
     @app.post("/patient-memory/edit", response_class=HTMLResponse)
-    def edit_patient_memory(
-        family_id: int = Form(...),
-        patient: str = Form(...),
-        fact_key: str = Form(...),
-        action: str = Form(...),
-        replacement: str = Form(""),
-        unit: str = Form(""),
-        note: str = Form(""),
-        uid: int = __import__("fastapi").Depends(current_user),
-    ):
-        families = tenancy.families_for_user(uid)
-        if int(family_id) not in {int(f["id"]) for f in families}:
-            raise HTTPException(403, "Нет доступа к этому семейному архиву")
-        family_guard(family_id, uid)
-        if patient not in db.patients(family_id):
-            raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+    async def edit_patient_memory(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("fact_key", "запись памяти"), ("action", "действие"))
+        family_id = 0
+        patient = ""
         try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            fact_key = _patient_memory_text(payload.get("fact_key"), "").strip()
+            action = _patient_memory_text(payload.get("action"), "").strip()
+            if action not in {"correct", "ignore", "restore"}:
+                raise _PatientMemoryInputError("Неизвестное действие с записью памяти.")
+            replacement = _patient_memory_text(payload.get("replacement"), "")
+            unit = _patient_memory_text(payload.get("unit"), "")
+            note = _patient_memory_text(payload.get("note"), "")
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
             patient_memory.save_edit(family_id, patient, fact_key, action, replacement, unit, note)
+        except _PatientMemoryInputError as exc:
+            return _patient_memory_page_error("Не удалось изменить память пациента", str(exc), family_id, patient)
+        except HTTPException as exc:
+            return _patient_memory_page_error("Не удалось изменить память пациента", str(exc.detail) if isinstance(exc.detail, str) else "Нет доступа к этому семейному архиву", family_id, patient, exc.status_code)
         except ValueError as exc:
-            return _page("Не удалось изменить память пациента", '<div class="card"><p>' + html.escape(str(exc)) + '</p><p><a href="/patient-memory?family_id=' + str(family_id) + '&patient=' + quote(patient, safe="") + '">Вернуться к памяти</a></p></div>', 400)
+            return _patient_memory_page_error("Не удалось изменить память пациента", str(exc), family_id, patient)
         return RedirectResponse(
             "/patient-memory?family_id=" + str(family_id) + "&patient=" + quote(patient, safe=""),
             status_code=303,
         )
 
-    @app.post("/patient-memory/manual/add", response_class=HTMLResponse)
-    def add_patient_memory_manual_fact(
-        family_id: int = Form(...), patient: str = Form(...), text: str = Form(...),
-        category: str = Form("note"), fact_date: str = Form(""),
-        uid: int = __import__("fastapi").Depends(current_user),
-    ):
-        families = tenancy.families_for_user(uid)
-        if int(family_id) not in {int(f["id"]) for f in families}:
-            raise HTTPException(403, "Нет доступа к этому семейному архиву")
-        family_guard(family_id, uid)
-        if patient not in db.patients(family_id):
-            raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+    @app.post("/api/patient-memory/edit")
+    async def edit_patient_memory_json(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("fact_key", "запись памяти"), ("action", "действие"))
+        family_id = 0
+        patient = ""
         try:
-            patient_memory.add_manual_fact(family_id, patient, text, category, fact_date, uid)
+            family_id, patient = _patient_memory_validate(payload, required)
+            fact_key = _patient_memory_text(payload.get("fact_key"), "").strip()
+            action = _patient_memory_text(payload.get("action"), "").strip()
+            if action not in {"correct", "ignore", "restore"}:
+                raise _PatientMemoryInputError("Неизвестное действие с записью памяти.")
+            replacement = _patient_memory_text(payload.get("replacement"), "")
+            unit = _patient_memory_text(payload.get("unit"), "")
+            note = _patient_memory_text(payload.get("note"), "")
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+            patient_memory.save_edit(family_id, patient, fact_key, action, replacement, unit, note)
+        except _PatientMemoryInputError as exc:
+            raise HTTPException(400, str(exc))
+        except HTTPException:
+            raise
         except ValueError as exc:
-            return _page("Не удалось добавить ручную запись", '<div class="card"><p>' + html.escape(str(exc)) + '</p><p><a href="/patient-memory?family_id=' + str(family_id) + '&patient=' + quote(patient, safe="") + '">Вернуться к памяти</a></p></div>', 400)
+            raise HTTPException(400, str(exc))
+        return JSONResponse({"ok": True, "status": "saved", "family_id": family_id, "patient": patient, "fact_key": fact_key, "action": action})
+
+    @app.post("/api/patient-memory/manual-add")
+    async def add_patient_memory_manual_fact_json(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("text", "текст записи"))
+        family_id = 0
+        patient = ""
+        try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            text = _patient_memory_text(payload.get("text"), "").strip()
+            if not text:
+                raise _PatientMemoryInputError("Не указаны обязательные поля: текст записи.")
+            category = _patient_memory_text(payload.get("category"), "note").strip() or "note"
+            fact_date = _patient_memory_text(payload.get("fact_date"), "").strip()
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+            patient_memory.add_manual_fact(family_id, patient, text, category, fact_date, uid)
+        except _PatientMemoryInputError as exc:
+            raise HTTPException(400, str(exc))
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return JSONResponse({"ok": True, "status": "added", "family_id": family_id, "patient": patient})
+
+    @app.post("/api/patient-memory/manual-update")
+    async def update_patient_memory_manual_fact_json(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("fact_id", "запись"), ("text", "текст записи"))
+        family_id = 0
+        patient = ""
+        try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            fact_id = int(str(payload.get("fact_id", "")).strip())
+            text = _patient_memory_text(payload.get("text"), "").strip()
+            if not text:
+                raise _PatientMemoryInputError("Не указаны обязательные поля: текст записи.")
+            category = _patient_memory_text(payload.get("category"), "note").strip() or "note"
+            fact_date = _patient_memory_text(payload.get("fact_date"), "").strip()
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+            patient_memory.update_manual_fact(family_id, patient, fact_id, text, category, fact_date, uid)
+        except _PatientMemoryInputError as exc:
+            raise HTTPException(400, str(exc))
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return JSONResponse({"ok": True, "status": "updated", "family_id": family_id, "patient": patient, "fact_id": fact_id})
+
+    @app.post("/api/patient-memory/manual-delete")
+    async def delete_patient_memory_manual_fact_json(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("fact_id", "запись"))
+        family_id = 0
+        patient = ""
+        try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            fact_id = int(str(payload.get("fact_id", "")).strip())
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+            patient_memory.delete_manual_fact(family_id, patient, fact_id)
+        except _PatientMemoryInputError as exc:
+            raise HTTPException(400, str(exc))
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return JSONResponse({"ok": True, "status": "deleted", "family_id": family_id, "patient": patient, "fact_id": fact_id})
+
+    @app.post("/api/patient-memory/proposal-action")
+    async def patient_memory_proposal_action(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("proposal_id", "предложение"), ("action", "действие"))
+        family_id = 0
+        patient = ""
+        try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            proposal_id = int(str(payload.get("proposal_id", "")).strip())
+            action = _patient_memory_text(payload.get("action"), "").strip().casefold()
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+            if action == "accept":
+                fact_id = patient_memory.accept_proposal(family_id, patient, proposal_id, uid)
+                return JSONResponse({"ok": True, "status": "accepted", "fact_id": fact_id})
+            if action == "reject":
+                patient_memory.reject_proposal(family_id, patient, proposal_id)
+                return JSONResponse({"ok": True, "status": "rejected"})
+            raise HTTPException(400, "Неизвестное действие")
+        except _PatientMemoryInputError as exc:
+            raise HTTPException(400, str(exc))
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/patient-memory/manual/add", response_class=HTMLResponse)
+    async def add_patient_memory_manual_fact(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("text", "текст записи"))
+        family_id = 0
+        patient = ""
+        try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            text = _patient_memory_text(payload.get("text"), "").strip()
+            category = _patient_memory_text(payload.get("category"), "note").strip() or "note"
+            fact_date = _patient_memory_text(payload.get("fact_date"), "").strip()
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+            patient_memory.add_manual_fact(family_id, patient, text, category, fact_date, uid)
+        except _PatientMemoryInputError as exc:
+            return _patient_memory_page_error("Не удалось добавить ручную запись", str(exc), family_id, patient)
+        except HTTPException as exc:
+            return _patient_memory_page_error("Не удалось добавить ручную запись", str(exc.detail) if isinstance(exc.detail, str) else "Нет доступа к этому семейному архиву", family_id, patient, exc.status_code)
+        except ValueError as exc:
+            return _patient_memory_page_error("Не удалось добавить ручную запись", str(exc), family_id, patient)
         return RedirectResponse("/patient-memory?family_id=" + str(family_id) + "&patient=" + quote(patient, safe=""), status_code=303)
 
     @app.post("/patient-memory/manual/update", response_class=HTMLResponse)
-    def update_patient_memory_manual_fact(
-        family_id: int = Form(...), patient: str = Form(...), fact_id: int = Form(...),
-        text: str = Form(...), category: str = Form("note"), fact_date: str = Form(""),
-        uid: int = __import__("fastapi").Depends(current_user),
-    ):
-        families = tenancy.families_for_user(uid)
-        if int(family_id) not in {int(f["id"]) for f in families}:
-            raise HTTPException(403, "Нет доступа к этому семейному архиву")
-        family_guard(family_id, uid)
-        if patient not in db.patients(family_id):
-            raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+    async def update_patient_memory_manual_fact(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("fact_id", "запись"), ("text", "текст записи"))
+        family_id = 0
+        patient = ""
         try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            fact_id = int(str(payload.get("fact_id", "")).strip())
+            text = _patient_memory_text(payload.get("text"), "").strip()
+            category = _patient_memory_text(payload.get("category"), "note").strip() or "note"
+            fact_date = _patient_memory_text(payload.get("fact_date"), "").strip()
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
             patient_memory.update_manual_fact(family_id, patient, fact_id, text, category, fact_date, uid)
+        except _PatientMemoryInputError as exc:
+            return _patient_memory_page_error("Не удалось изменить ручную запись", str(exc), family_id, patient)
+        except HTTPException as exc:
+            return _patient_memory_page_error("Не удалось изменить ручную запись", str(exc.detail) if isinstance(exc.detail, str) else "Нет доступа к этому семейному архиву", family_id, patient, exc.status_code)
         except ValueError as exc:
-            return _page("Не удалось изменить ручную запись", '<div class="card"><p>' + html.escape(str(exc)) + '</p><p><a href="/patient-memory?family_id=' + str(family_id) + '&patient=' + quote(patient, safe="") + '">Вернуться к памяти</a></p></div>', 400)
+            return _patient_memory_page_error("Не удалось изменить ручную запись", str(exc), family_id, patient)
         return RedirectResponse("/patient-memory?family_id=" + str(family_id) + "&patient=" + quote(patient, safe=""), status_code=303)
 
     @app.post("/patient-memory/manual/delete", response_class=HTMLResponse)
-    def delete_patient_memory_manual_fact(
-        family_id: int = Form(...), patient: str = Form(...), fact_id: int = Form(...),
-        uid: int = __import__("fastapi").Depends(current_user),
-    ):
-        families = tenancy.families_for_user(uid)
-        if int(family_id) not in {int(f["id"]) for f in families}:
-            raise HTTPException(403, "Нет доступа к этому семейному архиву")
-        family_guard(family_id, uid)
-        if patient not in db.patients(family_id):
-            raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+    async def delete_patient_memory_manual_fact(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("fact_id", "запись"))
+        family_id = 0
+        patient = ""
         try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            fact_id = int(str(payload.get("fact_id", "")).strip())
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
             patient_memory.delete_manual_fact(family_id, patient, fact_id)
+        except _PatientMemoryInputError as exc:
+            return _patient_memory_page_error("Не удалось удалить ручную запись", str(exc), family_id, patient)
+        except HTTPException as exc:
+            return _patient_memory_page_error("Не удалось удалить ручную запись", str(exc.detail) if isinstance(exc.detail, str) else "Нет доступа к этому семейному архиву", family_id, patient, exc.status_code)
         except ValueError as exc:
-            return _page("Не удалось удалить ручную запись", '<div class="card"><p>' + html.escape(str(exc)) + '</p><p><a href="/patient-memory?family_id=' + str(family_id) + '&patient=' + quote(patient, safe="") + '">Вернуться к памяти</a></p></div>', 400)
+            return _patient_memory_page_error("Не удалось удалить ручную запись", str(exc), family_id, patient)
         return RedirectResponse("/patient-memory?family_id=" + str(family_id) + "&patient=" + quote(patient, safe=""), status_code=303)
 
     @app.post("/patient-memory/proposal-action", response_class=HTMLResponse)
-    def patient_memory_proposal_action_page(
-        family_id: int = Form(...), patient: str = Form(...), proposal_id: int = Form(...),
-        action: str = Form(...), uid: int = __import__("fastapi").Depends(current_user),
-    ):
-        families = tenancy.families_for_user(uid)
-        if int(family_id) not in {int(f["id"]) for f in families}:
-            raise HTTPException(403, "Нет доступа к этому семейному архиву")
-        family_guard(family_id, uid)
-        if patient not in db.patients(family_id):
-            raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+    async def patient_memory_proposal_action_page(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
+        payload = await _patient_memory_payload(request)
+        required = (("family_id", "архив"), ("patient", "пациент"), ("proposal_id", "предложение"), ("action", "действие"))
+        family_id = 0
+        patient = ""
         try:
+            family_id, patient = _patient_memory_validate(payload, required)
+            proposal_id = int(str(payload.get("proposal_id", "")).strip())
+            action = _patient_memory_text(payload.get("action"), "").strip().casefold()
+            families = tenancy.families_for_user(uid)
+            if family_id not in {int(f["id"]) for f in families}:
+                raise HTTPException(403, "Нет доступа к этому семейному архиву")
+            family_guard(family_id, uid)
+            if patient not in db.patients(family_id):
+                raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
             if action == "accept":
                 patient_memory.accept_proposal(family_id, patient, proposal_id, uid)
             elif action == "reject":
                 patient_memory.reject_proposal(family_id, patient, proposal_id)
             else:
                 raise HTTPException(400, "Неизвестное действие")
+        except _PatientMemoryInputError as exc:
+            return _patient_memory_page_error("Не удалось обработать предложение", str(exc), family_id, patient)
+        except HTTPException as exc:
+            return _patient_memory_page_error("Не удалось обработать предложение", str(exc.detail) if isinstance(exc.detail, str) else "Нет доступа к этому семейному архиву", family_id, patient, exc.status_code)
         except ValueError as exc:
-            return _page("Не удалось обработать предложение", '<div class="card"><p>' + html.escape(str(exc)) + '</p></div>', 400)
+            return _patient_memory_page_error("Не удалось обработать предложение", str(exc), family_id, patient)
         return RedirectResponse(
             "/patient-memory?family_id=" + str(family_id) + "&patient=" + quote(patient, safe=""),
             status_code=303,
@@ -1746,52 +2081,6 @@ def install_assistant_routes(app, current_user, family_guard):
             raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
         return JSONResponse(patient_memory.get_snapshot(family_id, patient))
 
-    @app.post("/api/patient-memory/proposal-action")
-    async def patient_memory_proposal_action(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
-        try:
-            payload = await request.json()
-        except Exception:
-            raise HTTPException(400, "Некорректный запрос")
-        if not isinstance(payload, dict):
-            raise HTTPException(400, "Некорректный запрос")
-        try:
-            fid = int(payload.get("family_id"))
-            proposal_id = int(payload.get("proposal_id"))
-        except (TypeError, ValueError):
-            raise HTTPException(400, "Не указан архив или предложение")
-        patient = " ".join(str(payload.get("patient") or "").split())
-        action = str(payload.get("action") or "").strip().casefold()
-        families = tenancy.families_for_user(uid)
-        if fid not in {int(f["id"]) for f in families}:
-            raise HTTPException(403, "Нет доступа к этому семейному архиву")
-        family_guard(fid, uid)
-        if patient not in db.patients(fid):
-            raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
-        try:
-            if action == "accept":
-                fact_id = patient_memory.accept_proposal(fid, patient, proposal_id, uid)
-                return JSONResponse({"ok": True, "status": "accepted", "fact_id": fact_id})
-            if action == "reject":
-                patient_memory.reject_proposal(fid, patient, proposal_id)
-                return JSONResponse({"ok": True, "status": "rejected"})
-            raise HTTPException(400, "Неизвестное действие")
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
-
-    @app.get("/api/ai-consent")
-    def get_ai_consent(uid: int = __import__("fastapi").Depends(current_user)):
-        return JSONResponse(ai_consent.get(uid))
-
-    @app.post("/api/ai-consent")
-    async def update_ai_consent(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
-        try:
-            payload = await request.json()
-        except Exception:
-            raise HTTPException(400, "Некорректный запрос")
-        if not isinstance(payload, dict) or type(payload.get("granted")) is not bool:
-            raise HTTPException(400, "Ожидается явное булево значение granted")
-        return JSONResponse(ai_consent.set_consent(uid, payload["granted"]))
-
     @app.get("/assistant", response_class=HTMLResponse)
     def assistant_page(family_id: int | None = None, patient: str = "", uid: int = __import__("fastapi").Depends(current_user)):
         families = tenancy.families_for_user(uid)
@@ -1807,33 +2096,22 @@ def install_assistant_routes(app, current_user, family_guard):
             patient = patients[0] if len(patients) == 1 else ""
         family_options = "".join('<option value="' + str(f["id"]) + '"' + (" selected" if int(f["id"]) == fid else "") + ">" + html.escape(f["name"]) + "</option>" for f in families)
         patient_options = '<option value="">Выберите пациента</option>' + "".join('<option' + (" selected" if p == patient else "") + '>' + html.escape(p) + '</option>' for p in patients)
-        consent_state = ai_consent.get(uid)
-        consent_html = "" if consent_state["granted"] else (
-            '<label style="font-weight:400"><input type="checkbox" name="consent" value="yes" required style="width:auto"> '
-            'Я разрешаю передавать внешнему ИИ-провайдеру текст вопроса и только релевантные фрагменты документов выбранного пациента. '
-            'Согласие можно отозвать в настройках.</label>'
-        )
-        consent_message = (
-            "Разрешение на внешний ИИ-анализ сохранено для этой учётной записи; его можно отозвать в настройках. "
-            if consent_state["granted"] else "Без явного согласия данные внешнему ИИ не передаются. "
-        )
-        consent_note = '<p class="muted">' + consent_message + 'Ответ не заменяет консультацию врача.</p>'
         body = (
-            '<div class="card"><p>Ассистент сначала планирует поиск, затем ищет только в архиве выбранного пациента и анализирует найденные источники.</p>'
+            '<div class="card"><p>Ассистент сначала планирует поиск, затем ищет только в архиве выбранного пациента и анализирует найденные источники. '
+            'Перед отправкой внешнему провайдеру текст проходит обязательную локальную де-идентификацию; исходные файлы и необработанные персональные данные не передаются.</p>'
             '<form method="post" action="/assistant">'
             '<label>Семейный архив</label><select name="family_id" onchange="location.href=&quot;/assistant?family_id=&quot;+this.value">' + family_options + '</select>'
             '<label>Пациент</label><select name="patient" required>' + patient_options + '</select>'
             '<p><a href="/patient-memory?family_id=' + str(fid) + '&patient=' + quote(patient, safe="") + '">Открыть память пациента и историю показателей</a></p>'
             '<label>Вопрос</label><textarea name="question" rows="4" required maxlength="1200" placeholder="Например: сравни гемоглобин за последние полгода и покажи динамику"></textarea>'
         )
-        body += consent_html
         body += '<button type="submit">Найти и проанализировать</button></form>'
-        body += consent_note + '</div>'
+        body += '<p class="muted">Ответ не заменяет консультацию врача; возможные причины обсуждаются как гипотезы, а не как установленный диагноз.</p></div>'
         return _page("Медицинский ассистент", body)
 
     @app.post("/assistant", response_class=HTMLResponse)
     def assistant_ask(family_id: int = Form(...), patient: str = Form(...), question: str = Form(...),
-                      consent: str = Form(""), uid: int = __import__("fastapi").Depends(current_user)):
+                      uid: int = __import__("fastapi").Depends(current_user)):
         families = tenancy.families_for_user(uid)
         if not families or int(family_id) not in {int(f["id"]) for f in families}:
             raise HTTPException(403, "Нет доступа к этому семейному архиву")
@@ -1843,14 +2121,17 @@ def install_assistant_routes(app, current_user, family_guard):
         question = " ".join((question or "").split())[:1200]
         if not question:
             raise HTTPException(400, "Введите вопрос")
-        if consent == "yes":
-            ai_consent.set_consent(uid, True)
-        elif not ai_consent.get(uid)["granted"]:
-            return _page("Требуется согласие", '<div class="card">Вопрос и медицинские фрагменты не отправлялись нейросети. Чтобы продолжить, явно подтвердите согласие. После подтверждения оно сохранится для следующих вопросов; его можно отозвать в настройках.</div><p><a href="/assistant?family_id=' + str(family_id) + '&patient=' + quote(patient, safe="") + '">Вернуться</a></p>', 400)
-        # Classify only after explicit consent; never send the question to an external model before this check.
+        # This legacy endpoint shares one trace across classification, planning,
+        # and answer generation so every provider request/response is auditable.
+        trace_id = ai_trace_log.start(
+            family_id=family_id, actor_id=uid, mode="assistant_legacy", query=question,
+        )
+        # Stage 0: no consent gate. Every model call is gated by the operator kill
+        # switch (provider token / AI_CLASSIFICATION_ENABLED) and mandatory local
+        # de-identification inside ai_provider.chat_completion; fail closed there.
         try:
             from ai_provider import classify_medical_intent
-            intent = classify_medical_intent(question)
+            intent = classify_medical_intent(question, trace_id=trace_id, deid_scope=f"patient:{patient}")
         except Exception:
             intent = "unknown"
         if intent == "non_medical" or (intent == "unknown" and not _is_archive_related(question)):
@@ -1863,7 +2144,7 @@ def install_assistant_routes(app, current_user, family_guard):
             return _page("ИИ не настроен", '<div class="card">Не задан ' + html.escape(key_name) + '. Поиск не запускался и медицинские данные не отправлялись.</div><p><a href="/assistant?family_id=' + str(family_id) + '&patient=' + quote(patient, safe="") + '">Назад</a></p>', 503)
         try:
             try:
-                plan = _planner(question, token)
+                plan = _planner(question, token, trace_id=trace_id, deid_scope=f"family:{family_id}")
                 planner_status = "План сформирован моделью " + model + " (" + provider + ")"
             except Exception as exc:
                 logging.warning("Assistant planner unavailable (%s); using local keyword fallback", type(exc).__name__)
@@ -1896,7 +2177,7 @@ def install_assistant_routes(app, current_user, family_guard):
                 context += "\\n\\nОБЯЗАТЕЛЬНЫЕ ДЛЯ ПОЛНОЙ ИНТЕРПРЕТАЦИИ ДОКУМЕНТЫ НЕ НАЙДЕНЫ В АРХИВЕ:\\n" + "\\n".join(missing_context)
             if not rows:
                 planner_status += "; отдельные документы по запросу не найдены, использована память по всей истории"
-            answer = answer_archive_question(question, patient, context=context)
+            answer = answer_archive_question(question, patient, context=context, trace_id=trace_id)
             if answer.startswith("Не удалось получить ответ ИИ") or answer.startswith("Не задан "):
                 return _page("Ошибка анализа", '<div class="card">' + html.escape(answer) + '</div><p><a href="/assistant?family_id=' + str(family_id) + '&patient=' + quote(patient, safe="") + '">Попробовать ещё раз</a></p>', 502)
             source_rows = {int(r["id"]): r for r in rows}
@@ -1933,7 +2214,7 @@ def install_assistant_routes(app, current_user, family_guard):
 
     @app.post("/api/intelligent-search")
     async def intelligent_search(request: Request, uid: int = __import__("fastapi").Depends(current_user)):
-        """Family-scoped smart search. Document discovery is local; AI analysis requires explicit consent."""
+        """Family-scoped smart search. Document discovery is local; AI analysis runs through the mandatory de-id boundary."""
         families = tenancy.families_for_user(uid)
         if not families:
             raise HTTPException(400, "Сначала создайте семейный архив")
@@ -1956,7 +2237,12 @@ def install_assistant_routes(app, current_user, family_guard):
             raise HTTPException(400, "Введите запрос")
         request_started = time.monotonic()
         trace_id = ai_trace_log.start(family_id=fid, actor_id=uid, mode="smart_search", query=query)
-        ai_trace_log.emit_full(trace_id, "request.raw", query=query, conversation=payload.get("conversation", []), history=payload.get("history", []), selected_family_id=fid)
+        # Metadata-only request summary: never persist raw pre-deid query/history.
+        conversation_turns = len(payload.get("conversation", [])) if isinstance(payload.get("conversation"), list) else 0
+        history_turns_input = len(payload.get("history", [])) if isinstance(payload.get("history"), list) else 0
+        ai_trace_log.emit(trace_id, "request.metadata", query_fp=ai_trace_log.fingerprint(query),
+                          query_chars=len(query), conversation_turns=conversation_turns,
+                          history_turns=history_turns_input, selected_family_id=fid)
         people = db.patients(fid)
         ai_trace_log.emit(trace_id, "request.scope", patient_count=len(people), family_id=fid, conversation_turns=len(payload.get("conversation", [])) if isinstance(payload.get("conversation"), list) else 0)
         patient_records = db.patient_records(fid)
@@ -2069,6 +2355,32 @@ def install_assistant_routes(app, current_user, family_guard):
         scoped_people = [forced_patient] if forced_patient else (mentioned or people)
         explicit_memory_command = _looks_like_explicit_memory_command(query)
         explicit_measurements = _extract_memory_measurements(query)
+        explicit_allergy = _extract_explicit_allergy_fact(query)
+        if explicit_allergy:
+            allergy_patient = forced_patient or (mentioned[0] if len(mentioned) == 1 else None)
+            if not allergy_patient:
+                # Reuse the same family-scoped, inflection-aware resolver as every
+                # other patient mention. Do not maintain a weaker second matcher here:
+                # prefix matching can silently attach a fact to the wrong patient.
+                allergy_matches = _mentioned_people(patient_records, query)
+                if len(allergy_matches) == 1:
+                    allergy_patient = allergy_matches[0]
+            if not allergy_patient:
+                answer = "Уточни, для какого пациента сохранить аллергию. Пока ничего не записано."
+                return JSONResponse({"mode":"memory_clarification", "answer":answer,
+                    "documents":[], "missing_documents":[], "limitations":[],
+                    "data_completeness":"insufficient", "memory_proposals":[]})
+            proposal = patient_memory.propose_fact(
+                fid, allergy_patient, explicit_allergy["text"], explicit_allergy["category"],
+                date.today().isoformat(), memory_key=explicit_allergy["memory_key"],
+                reason="Аллергия указана пользователем в явной команде. Проверь формулировку и подтверди сохранение.",
+                actor_id=uid,
+            )
+            answer = "Подготовил предложение сохранить аллергию в память. Проверь формулировку и подтверди сохранение ниже."
+            ai_trace_log.emit(trace_id, "response.complete", status="ok", mode="memory_update", answer_chars=len(answer), proposal_count=1, model_called=False)
+            return JSONResponse({"mode":"memory_update", "answer":answer,
+                "documents":[], "missing_documents":[], "limitations":[],
+                "data_completeness":"general", "memory_proposals":[proposal]})
         if explicit_measurements and not forced_patient and len(mentioned) == 0:
             # Never guess which family member owns a user-entered measurement.
             if followup and len(previous_turn_people) == 1:
@@ -2140,20 +2452,9 @@ def install_assistant_routes(app, current_user, family_guard):
             needs_analysis = True
         if followup:
             needs_analysis = True
-        consent = payload.get("consent") is True or str(payload.get("consent") or "").casefold() in {"yes", "true", "1", "on"}
-        if needs_analysis and consent:
-            # This write follows an explicit affirmative user action; login alone never grants consent.
-            ai_consent.set_consent(uid, True)
-        consent_granted = ai_consent.get(uid)["granted"]
-        if needs_analysis and not consent_granted:
-            # Let the React chat request an explicit, in-context confirmation. No medical
-            # fragments are sent to the provider until the user checks the consent box and
-            # submits again; the affirmative request is persisted above on the next call.
-            return JSONResponse({
-                "needs_consent": True,
-                "message": "Для медицинского анализа требуется отдельное согласие на передачу вопроса и релевантных фрагментов документов внешнему ИИ-провайдеру. Пока согласие не подтверждено, медицинские данные не отправляются.",
-                "mode": "consent_required",
-            })
+        # Stage 0: consent is not a concept. needs_analysis alone routes to the
+        # model; the mandatory local de-identification boundary (deid, enforced
+        # inside ai_provider.chat_completion) still applies and fails closed.
 
         measurement_proposals = []
         # A patient-card scope overrides retrieval, but must not silently reassign a
@@ -2226,7 +2527,7 @@ def install_assistant_routes(app, current_user, family_guard):
                     plan = {"search_terms": [], "document_types": [], "allow_full_history": False, "original_question": query}
                 else:
                     try:
-                        plan = _planner(search_question, token, trace_id=trace_id)
+                        plan = _planner(search_question, token, trace_id=trace_id, deid_scope=f"family:{fid}")
                     except Exception as exc:
                         logging.warning("Smart search planner unavailable (%s); using local keyword fallback", type(exc).__name__)
                         plan = _fallback_plan(search_question)
@@ -2235,7 +2536,7 @@ def install_assistant_routes(app, current_user, family_guard):
                     previous_question=(previous_turn.get("question", "") if previous_turn else ""),
                     followup=followup,
                     explicit_document_addition=explicit_document_addition,
-                )
+                ) or _is_patient_overview_request(search_question, scoped_people)
                 requested_document_types = _explicitly_requested_document_types(query)
                 plan["allow_full_history"] = _explicit_full_history(search_question) or brief_summary or comparison_retrieval
                 plan["original_question"] = search_question
@@ -2304,13 +2605,14 @@ def install_assistant_routes(app, current_user, family_guard):
                                              + snapshot_text)
                         memory_parts.append("Пациент: " + str(memory_patient) + "\n" + snapshot_text[:per_patient_budget])
                     memory_context = "\n\n".join(memory_parts)[:8500]
-                ai_trace_log.emit(trace_id, "context.assembled", memory_context_present=bool(memory_context), history_turns=len(history_for_model), source_document_ids=[int(r["id"]) for r in rows], source_count=len(rows))
-                ai_trace_log.emit_full(trace_id, "context.raw", patient_names=scoped_people, memory_context=memory_context, prior_history=history_for_model, source_documents=[{k: v for k, v in r.items() if not str(k).startswith("_")} for r in rows], assembled_prompt_context=_context(rows))
+                ai_trace_log.emit(trace_id, "context.assembled", memory_context_present=bool(memory_context), history_turns=len(history_for_model), source_document_ids=[int(r["id"]) for r in rows], source_count=len(rows), patient_fingerprints=[ai_trace_log.fingerprint(p) for p in scoped_people])
                 answer_data = _structured_archive_answer(
-                    search_question, scoped_people, rows, history_for_model, memory_context=memory_context, trace_id=trace_id
+                    search_question, scoped_people, rows, history_for_model, memory_context=memory_context,
+                    trace_id=trace_id, deid_scope=f"family:{fid}",
                 )
                 ai_trace_log.emit(trace_id, "model.answer_parsed", answer_chars=len(answer_data.get("answer", "")), missing_document_count=len(answer_data.get("missing_documents", [])), memory_update_count=len(answer_data.get("memory_updates", [])), data_completeness=answer_data.get("data_completeness"))
-                ai_trace_log.emit_full(trace_id, "response.raw", answer_data=answer_data)
+                _trace_protected_safe(trace_id, "response.parsed", answer_data=answer_data,
+                                      answer_chars=len(answer_data.get("answer", "")))
                 # If the answer identifies a specifically referenced report, look for it
                 # locally by name before telling the user it is absent.
                 selected_source_ids = {int(row["id"]) for row in rows if row.get("id") is not None}
@@ -2341,7 +2643,7 @@ def install_assistant_routes(app, current_user, family_guard):
                             rows.sort(key=lambda r: (int(r.get("_search_score", r.get("_assistant_score", 0))),
                                                      _doc_date(r) or date.min), reverse=True)
                             rows = rows[:15]
-                    answer_data = _structured_archive_answer(search_question, scoped_people, rows, history_for_model, memory_context=memory_context, trace_id=trace_id)
+                    answer_data = _structured_archive_answer(search_question, scoped_people, rows, history_for_model, memory_context=memory_context, trace_id=trace_id, deid_scope=f"family:{fid}")
                 source_rows_for_memory = {int(r["id"]): r for r in rows if r.get("id") is not None}
                 for update in answer_data.get("memory_updates", [])[:6]:
                     source_id = int(update["source_document_id"])
@@ -2403,7 +2705,14 @@ def install_assistant_routes(app, current_user, family_guard):
                     limitations.append("В анализ включён ограниченный набор наиболее релевантных документов. Если нужен исчерпывающий обзор, уточните период или тип исследования.")
                 generation_status = answer_data.get("generation_status", "complete")
                 ai_trace_log.emit(trace_id, "response.complete", status="partial" if generation_status == "partial" else "ok", generation_status=generation_status, duration_ms=int((time.monotonic()-request_started)*1000), source_count=len(rows), source_document_ids=[int(r["id"]) for r in rows], missing_document_count=len(final_gaps))
-                ai_trace_log.emit_full(trace_id, "response.visible", answer=answer_data["answer"], patient_names=scoped_people, source_documents=[{k: v for k, v in r.items() if not str(k).startswith("_")} for r in rows])
+                _trace_protected_safe(
+                    trace_id, "response.visible",
+                    answer=answer_data["answer"],
+                    answer_chars=len(answer_data["answer"]),
+                    patient_fingerprints=[ai_trace_log.fingerprint(p) for p in scoped_people],
+                    source_document_ids=[int(r["id"]) for r in rows if r.get("id") is not None],
+                    source_count=len(rows),
+                )
                 try:
                     ai_interaction_log.record(family_id=fid, actor_id=uid, query=query, answer=answer_data["answer"],
                         mode="analysis", provider=provider_name, model=model, status=generation_status,

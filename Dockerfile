@@ -1,9 +1,8 @@
 FROM node:20-alpine AS frontend-build
 WORKDIR /frontend
-COPY frontend/package.json ./
-# Match the known-working CI install flags; the frontend currently has no lockfile
-# and includes peer dependencies that npm's strict resolver cannot resolve reliably.
-RUN npm install --legacy-peer-deps --no-audit --no-fund
+COPY frontend/package.json frontend/package-lock.json ./
+# Install the exact dependency graph verified by CI and committed in the lockfile.
+RUN npm ci --legacy-peer-deps --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 

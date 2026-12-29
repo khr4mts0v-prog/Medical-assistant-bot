@@ -27,12 +27,39 @@ function readableAnswer(value: unknown): string {
     } catch { break; }
   }
   // Do not show transport metadata if the model accidentally appends it to prose.
-  const internalFields = cleaned.search(/(?:^|\\n|\n)\s*(?:missing_documents|limitations|data_completeness|memory_updates)\s*:/i);
+  const internalFields = cleaned.search(/(?:^|\\n|\n)\s*(?:\*{1,2}\s*)?(?:missing_documents|limitations|data_completeness|memory_updates)(?:\s*\*{1,2})?\s*:/i);
   if (internalFields >= 0) cleaned = cleaned.slice(0, internalFields).trim();
   if (/^\s*\{/.test(cleaned) && /"(?:answer|missing_documents|data_completeness)"\s*:/.test(cleaned)) {
     return 'Не удалось корректно отобразить ответ модели. Повтори вопрос.';
   }
   return cleaned || 'Не удалось корректно отобразить ответ модели. Повтори вопрос.';
+}
+
+function readableFetchDetail(bodyText: string, status: number): string {
+  const text = String(bodyText || '').trim();
+  let detail = '';
+  try {
+    const parsed = JSON.parse(text);
+    const value = parsed && typeof parsed === 'object' ? parsed.detail : undefined;
+    if (Array.isArray(value)) {
+      detail = value.map((item) => {
+        if (item && typeof item === 'object') {
+          const loc = Array.isArray(item.loc) ? item.loc.join('.') : String(item.loc || '');
+          return (item.msg ? String(item.msg) : JSON.stringify(item)) + (loc ? ' (' + loc + ')' : '');
+        }
+        return String(item);
+      }).filter(Boolean).join('; ');
+    } else if (typeof value === 'string' && value.trim()) {
+      detail = value.trim();
+    } else if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string' && parsed.message.trim()) {
+      detail = parsed.message.trim();
+    }
+  } catch {
+    detail = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  const statusText = 'HTTP ' + status;
+  if (!detail) return 'Не удалось выполнить запрос (' + statusText + ').';
+  return (detail.length > 420 ? detail.slice(0, 420) + '…' : detail) + ' (' + statusText + ').';
 }
 
 function ArchiveDocumentIcon({ name, size = 22 }: { name: string; size?: number }) {
@@ -107,7 +134,7 @@ async function fetchScreen(url: string): Promise<Screen> {
     throw new Error('Недостаточно прав для просмотра этого раздела.');
   }
   const text = await response.text();
-  if (!response.ok) throw new Error('Не удалось открыть раздел (' + response.status + ').');
+  if (!response.ok) throw new Error(readableFetchDetail(text, response.status));
   const parsed = new DOMParser().parseFromString(text, 'text/html');
   return { url: response.url, html: extractContent(text), title: parsed.title || 'Медицинский архив' };
 }
@@ -121,7 +148,6 @@ function HomeReactView({familyId,onNavigate,onAsk}: {familyId:number|null;onNavi
   const [payload,setPayload] = useState<HomePayload|null>(null);
   const [busy,setBusy] = useState(true);
   const [error,setError] = useState('');
-  const [consent,setConsent] = useState(false);
   const [uploadBusy,setUploadBusy] = useState(false);
   const [uploadStatus,setUploadStatus] = useState('');
   const [refreshKey,setRefreshKey] = useState(0);
@@ -148,7 +174,6 @@ function HomeReactView({familyId,onNavigate,onAsk}: {familyId:number|null;onNavi
     try {
       const data=new FormData();
       data.append('family_id',String(payload.selected_family_id));
-      data.append('ai_consent',consent?'true':'false');
       chosen.forEach(file=>data.append('files',file,file.name));
       const response=await fetch('/upload',{method:'POST',body:data,credentials:'same-origin'});
       const body=await response.text();
@@ -181,7 +206,7 @@ function HomeReactView({familyId,onNavigate,onAsk}: {familyId:number|null;onNavi
           <textarea aria-label="Вопрос ИИ-ассистенту" rows={2} maxLength={1200} value={quickQuery} onChange={event=>setQuickQuery(event.target.value)} placeholder="Например: сравни последние анализы крови" required />
           <button type="submit" disabled={!quickQuery.trim()}><Search size={17}/> Спросить ИИ</button>
         </form>
-        <p className="home-react-query-note">Внешнему ИИ документы передаются только при наличии явного согласия.</p>
+        <p className="home-react-query-note">OCR выполняется локально. Перед любой внешней ИИ-передачей данные проходят обязательную локальную де-идентификацию; небезопасные или необрабатываемые данные не отправляются.</p>
       </section>
       <section className="home-react-section home-react-archive-selector">
         <div className="home-react-section-heading"><div><div className="eyebrow">ПРОСТРАНСТВО ДАННЫХ</div><h2>Семейные архивы</h2></div><button type="button" className="button-link" onClick={()=>setCreateFamilyOpen(v=>!v)}><Plus size={16}/> Создать архив</button></div>
@@ -201,10 +226,9 @@ function HomeReactView({familyId,onNavigate,onAsk}: {familyId:number|null;onNavi
       </section>}
       <section className="home-react-section home-react-upload-section">
         <div className="home-react-section-heading"><div><div className="eyebrow">ЗАГРУЗКА</div><h2>Добавить документы</h2><p className="muted">PDF, фотографии и сканы · до {payload.upload_limit_mb} МБ на файл.</p></div></div>
-        <div className="card home-react-upload"><label className="home-react-consent"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> Разрешаю отправить OCR-текст внешнему ИИ для уточнения типа документа</label><label className={'home-react-file-picker '+(uploadBusy?'disabled':'')}><Upload size={28}/><span className="home-react-file-picker-copy"><strong>{uploadBusy?'Передаём файлы…':'Загрузить документ'}</strong><small>{uploadBusy?'Файл отправляется на сервер':'Нажми, чтобы выбрать PDF, фото или скан'}</small></span><input type="file" accept="image/*,application/pdf,.tif,.tiff,.bmp" multiple disabled={uploadBusy||payload.families.length===0} onChange={e=>{void uploadFiles(e.target.files);e.currentTarget.value='';}}/></label>{uploadStatus&&<p className="home-react-upload-status" role="status">{uploadStatus}</p>}</div>
+        <div className="card home-react-upload"><label className={'home-react-file-picker '+(uploadBusy?'disabled':'')}><Upload size={28}/><span className="home-react-file-picker-copy"><strong>{uploadBusy?'Передаём файлы…':'Загрузить документ'}</strong><small>{uploadBusy?'Файл отправляется на сервер':'Нажми, чтобы выбрать PDF, фото или скан'}</small></span><input type="file" accept="image/*,application/pdf,.tif,.tiff,.bmp" multiple disabled={uploadBusy||payload.families.length===0} onChange={e=>{void uploadFiles(e.target.files);e.currentTarget.value='';}}/></label>{uploadStatus&&<p className="home-react-upload-status" role="status">{uploadStatus}</p>}</div>
       </section>
       {payload.selected_family_id===null && <section className="home-react-section card home-react-no-family"><Users size={24}/><strong>Семейный архив ещё не выбран</strong><p>Создай или выбери архив в разделе «Настройки архива», затем добавь карточки членов семьи.</p><button type="button" onClick={()=>onNavigate('/settings')}>Открыть настройки архива</button></section>}
-      <p className="home-react-safety"><ShieldCheck size={16}/> Перед загрузкой реальных медицинских документов проверь резервное копирование и права доступа.</p>
     </>}
   </div>;
 }
@@ -255,7 +279,7 @@ function InboxReactView({familyId,onNavigate}: {familyId:number;onNavigate:(url:
     {!busy&&payload&&payload.documents.length>0&&<form className="inbox-react-bulk" onSubmit={assignSelected}>
       <section className="card inbox-react-bulk-tools"><div><strong>Массовое назначение</strong><p className="muted">Выбирай только документы, которые относятся к одному пациенту.</p></div><label>Пациент<select value={patient} onChange={event=>setPatient(event.target.value)} required><option value="" disabled>Выбери пациента</option>{payload.patients.map(p=><option key={p.name} value={p.name}>{p.name}</option>)}</select></label><button type="submit" disabled={!selected.length||!patient||submitting}>{submitting?'Обрабатываем…':'Назначить выбранные ('+selected.length+')'}</button></section>
       <div className="inbox-react-list"><div className="inbox-react-select-all"><label><input type="checkbox" checked={payload.documents.length>0&&selected.length===payload.documents.length} onChange={event=>setSelected(event.target.checked?payload.documents.map(d=>d.id):[])}/> Выбрать все</label><span>{payload.documents.length} документов</span></div>
-        {payload.documents.map(doc=><article className="inbox-react-document" key={doc.id}><label className="inbox-react-document-check"><input type="checkbox" checked={selected.includes(doc.id)} onChange={event=>setSelected(current=>event.target.checked?[...current,doc.id]:current.filter(id=>id!==doc.id))}/></label><div className="inbox-react-document-copy"><strong>{doc.name}</strong><small>Добавлен: {doc.created||'дата не указана'}</small></div><button type="button" className="button-link" onClick={()=>onNavigate('/families/'+familyId+'/inbox/'+doc.id)}>Открыть и классифицировать</button></article>)}
+        {payload.documents.map(doc=><article className="inbox-react-document inbox-react-document-clickable" key={doc.id} role="link" tabIndex={0} aria-label={'Открыть для классификации: '+doc.name} onClick={()=>onNavigate('/families/'+familyId+'/inbox/'+doc.id)} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();onNavigate('/families/'+familyId+'/inbox/'+doc.id);}}}><label className="inbox-react-document-check" onClick={event=>event.stopPropagation()}><input type="checkbox" checked={selected.includes(doc.id)} onChange={event=>setSelected(current=>event.target.checked?[...current,doc.id]:current.filter(id=>id!==doc.id))}/></label><div className="inbox-react-document-copy"><strong>{doc.name}</strong><small>Добавлен: {doc.created||'дата не указана'}</small></div><span className="button-link" aria-hidden="true">Открыть для классификации</span></article>)}
       </div>
     </form>}
   </div>;
@@ -364,7 +388,7 @@ function PatientReactView({familyId, patient, onAsk}: {familyId:number; patient:
       <div className="patient-react-actions" aria-label="Действия с пациентом"><button type="button" className="patient-action patient-action-primary" onClick={() => onAsk()}><BrainCircuit size={17}/> Спросить ИИ</button><a className="patient-action patient-action-secondary" href={'/patient-memory?family_id='+familyId+'&patient='+encodeURIComponent(patient)}>Память пациента</a><a className="patient-action patient-action-secondary" href={base+'/edit'}>Редактировать</a><button type="button" className="patient-action patient-action-secondary" onClick={() => document.getElementById('patient-react-upload')?.scrollIntoView({behavior:'smooth',block:'start'})}><Plus size={17}/> Добавить документы</button></div>
     </div>
     <form className="card patient-react-search" onSubmit={event=>event.preventDefault()}><label htmlFor="patient-react-q">Поиск по документам пациента</label><div className="row"><input id="patient-react-q" type="search" value={query} onChange={event=>setQuery(event.target.value)} placeholder="Например: анализы, УЗИ, выписка"/>{query && <button type="button" onClick={()=>setQuery('')}>Сбросить</button>}</div></form>
-    {payload?.capabilities.upload && <section id="patient-react-upload" className="card patient-react-upload"><h2>Добавить документы</h2><form method="post" encType="multipart/form-data" action={base+'/upload'}><input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp" required/><label><input type="checkbox" name="ai_consent" value="true"/> Разрешаю отправить OCR-текст внешнему ИИ для уточнения типа документа</label><button type="submit">Загрузить и распознать</button></form></section>}
+    {payload?.capabilities.upload && <section id="patient-react-upload" className="card patient-react-upload"><h2>Добавить документы</h2><form method="post" encType="multipart/form-data" action={base+'/upload'}><input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp" required/><button type="submit">Загрузить и распознать</button></form></section>}
     <div className="patient-react-tabs" role="tablist" aria-label="Вид документов"><button type="button" role="tab" aria-selected={view==='timeline'} className={view==='timeline'?'active':''} onClick={()=>setView('timeline')}>Хронология</button><button type="button" role="tab" aria-selected={view==='tree'} className={view==='tree'?'active':''} onClick={()=>setView('tree')}>Дерево документов</button></div>
     {view==='tree' && <div className="patient-react-selection"><div><strong>Выбор документов для ИИ</strong><p>По умолчанию ассистент сам ищет подходящие документы. Включи выбор, чтобы ограничить запрос отмеченными файлами.</p></div><button type="button" onClick={()=>{setSelectionMode(v=>!v);setSelected([]);}}>{selectionMode?'Отменить выбор':'Выбрать документы'}</button>{selectionMode && <span>{selected.length} выбрано</span>}</div>}
     {busy && <div className="skeleton"><div/><div/><div/></div>}
@@ -502,7 +526,6 @@ function SettingsReactView({familyId,onNavigate}: {familyId:number|null;onNaviga
       <section className="card settings-react-card"><div className="settings-react-card-icon"><Cloud size={20}/></div><div className="settings-react-card-body"><h2>Хранение документов</h2><p>Текущий режим: <strong>{data.storage_label}</strong></p>
         {data.is_demo?<p className="muted">Подключение внешнего хранилища отключено для демо-аккаунта.</p>:data.storage_label==='Яндекс Диск'?<><p>{data.disk_connected?'Яндекс Диск подключён.':'Яндекс Диск ещё не подключён.'}</p>{data.can_connect_disk&&<button type="button" onClick={()=>onNavigate('/families/'+data.family_id+'/connect-disk')}>Подключить Яндекс Диск</button>}</>:<p className="muted">Подключение Яндекс Диска добавим отдельным этапом; сейчас используется локальное хранилище.</p>}
       </div></section>
-      <section className="card settings-react-card"><div className="settings-react-card-icon"><ShieldCheck size={20}/></div><div className="settings-react-card-body"><h2>Резервное копирование</h2><p>Перед загрузкой реальных медицинских документов проверь наличие внешней резервной копии и возможность восстановления.</p></div></section>
     </>}
   </div>;
 }
@@ -650,9 +673,9 @@ function PatientMemoryReactView({familyId,patient,onNavigate}: {familyId:number;
     setBusy(true);setError('');
     try {
       const response=await fetch('/api/patient-memory?family_id='+familyId+'&patient='+encodeURIComponent(patient),{credentials:'same-origin',cache:'no-store'});
-      const data=await response.json();
-      if(!response.ok) throw new Error(data.detail||'Не удалось загрузить память пациента');
-      setPayload(data);
+      const text=await response.text();
+      if(!response.ok) throw new Error(readableFetchDetail(text,response.status));
+      setPayload(JSON.parse(text));
     } catch(e){setError(e instanceof Error?e.message:'Не удалось загрузить память пациента');}
     finally{setBusy(false);}
   },[familyId,patient]);
@@ -661,8 +684,8 @@ function PatientMemoryReactView({familyId,patient,onNavigate}: {familyId:number;
     setActionId(Number(proposal.id));setError('');setNotice('');
     try{
       const response=await fetch('/api/patient-memory/proposal-action',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({family_id:familyId,patient,proposal_id:proposal.id,action})});
-      const data=await response.json();
-      if(!response.ok)throw new Error(data.detail||'Не удалось обработать предложение');
+      const text=await response.text();
+      if(!response.ok)throw new Error(readableFetchDetail(text,response.status));
       setPayload(previous=>previous?{...previous,pending_proposals:(previous.pending_proposals||[]).filter(item=>item.id!==proposal.id)}:previous);
       setNotice(action==='accept'?'Запись подтверждена и добавлена в память пациента':'Предложение отклонено');
     }catch(e){setError(e instanceof Error?e.message:'Не удалось обработать предложение');}
@@ -727,11 +750,6 @@ function App() {
   const [documentSelectionActive, setDocumentSelectionActive] = useState(false);
   const [selectedDocumentIds, setSelectedDocumentIds] = useState<number[]>([]);
   const [smartQuery, setSmartQuery] = useState('');
-  const [smartConsent, setSmartConsent] = useState(false);
-  const [aiConsentGranted, setAiConsentGranted] = useState(false);
-  const [aiConsentLoaded, setAiConsentLoaded] = useState(false);
-  const [aiConsentActionBusy, setAiConsentActionBusy] = useState(false);
-  const [aiConsentError, setAiConsentError] = useState('');
   const [smartBusy, setSmartBusy] = useState(false);
   const [smartError, setSmartError] = useState('');
   const [smartResult, setSmartResult] = useState<any>(null);
@@ -740,7 +758,15 @@ function App() {
   const contentRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<string[]>([]);
   const smartComposeFormRef = useRef<HTMLFormElement>(null);
+  const smartChatBodyRef = useRef<HTMLDivElement>(null);
   const autoSubmitPendingRef = useRef(false);
+
+  useEffect(() => {
+    if (!smartSearchOpen) return;
+    const body = smartChatBodyRef.current;
+    if (!body) return;
+    body.scrollTo({ top: body.scrollHeight, behavior: 'smooth' });
+  }, [smartConversation, smartBusy, smartError, smartSearchOpen]);
 
   useEffect(() => {
     if (!smartSearchOpen || !smartQuery.trim() || smartBusy || !autoSubmitPendingRef.current) return;
@@ -765,20 +791,10 @@ function App() {
     }
     setDocumentSelectionActive(false);
     setSelectedDocumentIds([]);
-    setSmartConversation([]); setSmartQuery(''); setSmartResult(null); setSmartError(''); setSmartConsent(false);
+    setSmartConversation([]); setSmartQuery(''); setSmartResult(null); setSmartError('');
     setSmartSearchOpen(true);
     return () => { active = false; };
   }, [assistantRoute, path]);
-
-  useEffect(() => {
-    let active = true;
-    fetch('/api/ai-consent', { credentials: 'same-origin' })
-      .then(response => response.ok ? response.json() : Promise.reject(new Error('Не удалось получить настройки согласия')))
-      .then(data => { if (active) setAiConsentGranted(data.granted === true); })
-      .catch(() => { if (active) setAiConsentGranted(false); })
-      .finally(() => { if (active) setAiConsentLoaded(true); });
-    return () => { active = false; };
-  }, []);
 
   const navigate = useCallback(async (url: string, push = true) => {
     setLoading(true); setError(''); setMenuOpen(false);
@@ -868,7 +884,6 @@ function App() {
     const zone = root.querySelector<HTMLElement>('#quick-upload');
     const input = root.querySelector<HTMLInputElement>('#upload-files');
     const familySelect = root.querySelector<HTMLSelectElement>('#upload-family');
-    const aiConsent = root.querySelector<HTMLInputElement>('#ai-classification-consent');
     const queue = root.querySelector<HTMLElement>('#upload-queue');
     const choose = root.querySelector<HTMLButtonElement>('#choose-files');
     const openPicker = (event: MouseEvent) => {
@@ -892,7 +907,6 @@ function App() {
         const data = new FormData();
         data.append('family_id', familySelect?.value || '');
         data.append('files', file, file.name);
-        data.append('ai_consent', aiConsent?.checked ? 'true' : 'false');
         const xhr = new XMLHttpRequest();
         pendingRequests += 1;
         xhr.open('POST', '/upload');
@@ -926,7 +940,7 @@ function App() {
         const patient = String(patientAssistant.dataset.patient || '').trim();
         if (!Number.isInteger(familyId) || familyId <= 0 || !patient) return;
         setPatientAssistantScope({familyId, patient});
-        setSmartConversation([]); setSmartQuery(''); setSmartResult(null); setSmartError(''); setSmartConsent(false);
+        setSmartConversation([]); setSmartQuery(''); setSmartResult(null); setSmartError('');
         setSmartSearchOpen(true);
         return;
       }
@@ -988,7 +1002,7 @@ function App() {
           setSmartConversation([]);
           setSmartQuery(query);
           setSmartSearchOpen(true);
-          setSmartConsent(false);
+
           setSmartError('');
           setSmartResult(null);
           setSmartBusy(false);
@@ -1004,7 +1018,7 @@ function App() {
         const isBulkAssignment = action.pathname.endsWith('/inbox/assign-selected');
         const response = await fetch(action.pathname + action.search, { method, body: data, credentials: 'same-origin', redirect: 'follow' });
         const html = await response.text();
-        if (!response.ok) throw new Error('Не удалось сохранить данные (' + response.status + ').');
+        if (!response.ok) throw new Error(readableFetchDetail(html, response.status));
         if (isBulkAssignment) {
           const parsedResult = new DOMParser().parseFromString(html, 'text/html');
           const resultText = (parsedResult.body.textContent || '').toLowerCase();
@@ -1103,8 +1117,8 @@ function App() {
           patient: proposal.patient,
         }),
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.detail || 'Не удалось обновить память пациента.');
+      const text = await response.text();
+      if (!response.ok) throw new Error(readableFetchDetail(text, response.status));
       setSmartConversation((previous: any[]) => previous.map((turn: any, index: number) =>
         index === turnIndex
           ? { ...turn, result: { ...turn.result, memory_proposals: (turn.result?.memory_proposals || []).filter((item: any) => item.id !== proposal.id) } }
@@ -1123,13 +1137,13 @@ function App() {
         <header className="app-modal-header">
           <div><span className="modal-eyebrow">{patientAssistantScope ? 'КАРТОЧКА ПАЦИЕНТА' : 'СЕМЕЙНЫЙ АРХИВ'}</span><h2>{patientAssistantScope ? 'ИИ по пациенту: ' + patientAssistantScope.patient : 'ИИ-ассистент'}</h2><p className="smart-search-subtitle">{patientAssistantScope ? (documentSelectionActive ? 'Режим выбора: анализирую только отмеченные документы и память этого пациента.' : 'Поиск и анализ ограничены этим пациентом; по умолчанию ИИ сам подберёт релевантные документы и учтёт его память.') : 'Задавай вопросы обычным языком. Сначала ответ, ниже — документы, на которых он основан.'}</p></div>
           <div className="smart-chat-head-actions">
-            <button type="button" className="icon-button" aria-label="Новый диалог" title="Новый диалог" disabled={smartBusy} onClick={() => {setSmartConversation([]);setSmartQuery('');setSmartResult(null);setSmartError('');setSmartConsent(false);}}><Plus size={19}/></button>
+            <button type="button" className="icon-button" aria-label="Новый диалог" title="Новый диалог" disabled={smartBusy} onClick={() => {setSmartConversation([]);setSmartQuery('');setSmartResult(null);setSmartError('');}}><Plus size={19}/></button>
             <button type="button" className="icon-button" aria-label={assistantRoute ? 'Вернуться в архив' : 'Закрыть чат'} onClick={() => { if (assistantRoute) { void navigate('/'); setSmartSearchOpen(false); } else setSmartSearchOpen(false); }}><X size={20}/></button>
           </div>
         </header>
-        <div className="smart-search-body smart-chat-body">
+        <div ref={smartChatBodyRef} className="smart-search-body smart-chat-body">
           {patientAssistantScope && documentSelectionActive && <div className="smart-selected-sources-note"><strong>Выбрано документов: {selectedDocumentIds.length}</strong><span>Будут использованы только эти файлы и память пациента. Чтобы изменить набор, закрой чат и отметь нужные файлы в дереве.</span></div>}
-          {smartConversation.length === 0 && !smartResult?.needs_consent && <section className="smart-chat-welcome">
+          {smartConversation.length === 0 && !smartResult && <section className="smart-chat-welcome">
             <h3>Что разберём?</h3><p>Я найду подходящие документы, подготовлю сводку и укажу, если важных источников не хватает.</p>
             <div className="smart-chat-suggestions">
               <button type="button" onClick={() => setSmartQuery('Дай краткую сводку по УЗИ Саши')}>Сводка по УЗИ Саши</button>
@@ -1182,7 +1196,6 @@ function App() {
           </div>
           {smartBusy && <div className="smart-search-loading" role="status"><span className="smart-spinner"/>Ищу документы и готовлю ответ…</div>}
           {smartError && <div className="error-banner" role="alert">{smartError}</div>}
-          {smartResult?.needs_consent && <p className="smart-consent-note">{smartResult.message}</p>}
           <form ref={smartComposeFormRef} className="smart-search-form smart-chat-compose" onSubmit={async event => {
             event.preventDefault();
             const submittedQuestion = smartQuery.trim();
@@ -1201,42 +1214,25 @@ function App() {
                 patient_scope: turn.patientScope || null,
               }));
               const history = conversation.map((turn:any) => turn.question);
-              const response = await fetch('/api/intelligent-search', {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:submittedQuestion,history,conversation,family_id:familyId,patient_scope:patientAssistantScope?.patient,document_selection_mode:selectionMode,selected_document_ids:selectionMode ? selectedDocumentIds : [],consent:smartConsent})});
+              const response = await fetch('/api/intelligent-search', {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:submittedQuestion,history,conversation,family_id:familyId,patient_scope:patientAssistantScope?.patient,document_selection_mode:selectionMode,selected_document_ids:selectionMode ? selectedDocumentIds : []})});
               const result = await response.json();
               if (!response.ok) throw new Error(result.detail || result.error || 'Не удалось выполнить запрос.');
-              if (result.needs_consent) {
-                setSmartResult(result);
-                setSmartConsent(false);
-              } else {
-                if (smartConsent) {
-                  // Reflect the server's persisted consent state; a checkbox alone does not grant consent.
-                  try {
-                    const consentResponse = await fetch('/api/ai-consent', {credentials:'same-origin'});
-                    if (consentResponse.ok) {
-                      const consentState = await consentResponse.json();
-                      setAiConsentGranted(consentState.granted === true);
-                    }
-                  } catch {}
-                  setSmartConsent(false);
-                }
-                setSmartConversation((previous:any[]) => [...previous,{
-                  question:submittedQuestion,
-                  result,
-                  familyId: familyId || null,
-                  patientScope: patientAssistantScope?.patient || null,
-                }].slice(-20));
-                setSmartResult(null);
-                setSmartQuery('');
-              }
+              setSmartConversation((previous:any[]) => [...previous,{
+                question:submittedQuestion,
+                result,
+                familyId: familyId || null,
+                patientScope: patientAssistantScope?.patient || null,
+              }].slice(-20));
+              setSmartResult(null);
+              setSmartQuery('');
             } catch (e) {setSmartError(e instanceof Error ? e.message : 'Не удалось выполнить запрос');}
             finally {setSmartBusy(false);}
           }}>
             <label htmlFor="smart-search-query">Что хочешь узнать?</label>
             <textarea id="smart-search-query" rows={2} maxLength={1200} value={smartQuery} onChange={e => setSmartQuery(e.target.value)} placeholder="Например: Дай краткую сводку по УЗИ Саши" required />
-            {smartResult?.needs_consent && <label className="smart-consent"><input type="checkbox" checked={smartConsent} onChange={e => setSmartConsent(e.target.checked)} /> Я разрешаю отправить вопрос и найденные фрагменты медицинских документов внешнему ИИ-провайдеру для анализа.</label>}
-            <button type="submit" disabled={smartBusy || !smartQuery.trim()}>{smartBusy ? 'Готовлю ответ…' : smartResult?.needs_consent ? 'Продолжить анализ' : 'Отправить'}</button>
+            <button type="submit" disabled={smartBusy || !smartQuery.trim()}>Отправить</button>
           </form>
-          <p className="smart-search-footnote">Медицинские фрагменты передаются внешней модели только после явного согласия. ИИ может ошибаться; источники всегда доступны для проверки.</p>
+          <p className="smart-search-footnote">OCR выполняется локально. Перед любой внешней ИИ-передачей данные проходят обязательную локальную де-идентификацию; небезопасные или необрабатываемые данные не отправляются. ИИ может ошибаться; источники всегда доступны для проверки.</p>
         </div>
       </section>
     </div>}
@@ -1251,7 +1247,7 @@ function App() {
           try {
             const response = await fetch(form.action, {method:(form.method || 'post').toUpperCase(), body:new FormData(form), credentials:'same-origin', redirect:'follow'});
             const html = await response.text();
-            if (!response.ok) throw new Error('Не удалось сохранить данные (' + response.status + ').');
+            if (!response.ok) throw new Error(readableFetchDetail(html, response.status));
             const finalUrl = new URL(response.url);
             const next: Screen = {url:finalUrl.pathname + finalUrl.search, html:extractContent(html), title:new DOMParser().parseFromString(html,'text/html').title || 'Медицинский архив'};
             window.history.pushState({medicalArchive:true},'',next.url); setPath(next.url); setScreen(next); setModal(null); window.scrollTo({top:0,behavior:'instant' as ScrollBehavior});
@@ -1286,30 +1282,12 @@ function App() {
         <article className="settings-card"><div className="settings-icon"><Cloud size={21}/></div><div><h2>Хранение документов</h2><p>Сейчас документы хранятся локально на VPS. Подключение Яндекс Диска добавим отдельным этапом с OAuth и проверкой прав доступа.</p><span className="status-pill">Локальное хранилище</span></div></article>
         <article className="settings-card"><div className="settings-icon"><BrainCircuit size={21}/></div><div>
           <h2>Внешний ИИ-анализ</h2>
-          <p>При включении внешнему ИИ-провайдеру передаётся ваш вопрос и только отобранные релевантные фрагменты документов выбранного пациента. Весь архив целиком не отправляется. Вход в аккаунт сам по себе не означает согласия.</p>
-          <span className="status-pill">{!aiConsentLoaded ? 'Проверка настроек…' : aiConsentGranted ? 'Согласие включено' : 'Согласие не дано'}</span>
-          {aiConsentError && <p role="alert">{aiConsentError}</p>}
-          <button type="button" disabled={!aiConsentLoaded || aiConsentActionBusy} onClick={async () => {
-            const nextGranted = !aiConsentGranted;
-            setAiConsentActionBusy(true); setAiConsentError('');
-            try {
-              const response = await fetch('/api/ai-consent', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({granted:nextGranted})});
-              const data = await response.json();
-              if (!response.ok) throw new Error(data.detail || data.error || 'Не удалось сохранить согласие');
-              setAiConsentGranted(data.granted === true);
-              setSmartConsent(false);
-              setSmartResult(null);
-              setToast(data.granted ? 'Согласие на внешний ИИ-анализ сохранено' : 'Согласие отозвано');
-              window.setTimeout(() => setToast(''), 3500);
-            } catch (e) { setAiConsentError(e instanceof Error ? e.message : 'Не удалось изменить согласие'); }
-            finally { setAiConsentActionBusy(false); }
-          }}>{aiConsentActionBusy ? 'Сохранение…' : aiConsentGranted ? 'Отозвать согласие' : 'Дать согласие на внешний ИИ-анализ'}</button>
-          <p className="muted">Согласие сохраняется для учётной записи и действует для следующих вопросов, пока вы его не отзовёте. Настройку можно изменить здесь в любое время.</p>
+          <p>OCR выполняется локально. Перед любой внешней ИИ-передачей данные проходят обязательную локальную де-идентификацию; небезопасные или необрабатываемые данные не отправляются. Внешнему ИИ-провайдеру передаётся ваш вопрос и только отобранные релевантные фрагменты документов выбранного пациента. Весь архив целиком не отправляется.</p>
         </div></article>
         <article className="settings-card"><div className="settings-icon"><ShieldCheck size={21}/></div><div><h2>Безопасность</h2><p>Не храните медицинские данные в публичном кеше браузера. Перед использованием реальных документов необходимо проверить резервное копирование.</p></div></article>
       </section> : <section className={'page-content ' + (loading ? 'is-loading' : '')} style={assistantRoute ? {display:'none'} : undefined}>
         {error && <div className="error-banner" role="alert">{error}<button onClick={() => navigate(path, false)}>Повторить</button></div>}
-        {loading && !screen ? <div className="skeleton"><div/><div/><div/></div> : path.split('?')[0] === '/' ? <HomeReactView familyId={new URLSearchParams(path.split('?')[1] || '').has('family_id') ? Number(new URLSearchParams(path.split('?')[1] || '').get('family_id')) : null} onNavigate={(url)=>{void navigate(url);}} onAsk={(query,selectedFamilyId)=>{autoSubmitPendingRef.current=true;setPatientAssistantScope(null);setAssistantFamilyId(selectedFamilyId);setDocumentSelectionActive(false);setSelectedDocumentIds([]);setSmartConversation([]);setSmartQuery(query);setSmartResult(null);setSmartError('');setSmartConsent(false);setSmartSearchOpen(true);}} /> : searchRoute ? <SearchReactView familyId={new URLSearchParams(path.split('?')[1] || '').has('family_id') ? Number(new URLSearchParams(path.split('?')[1] || '').get('family_id')) : null} onNavigate={(url)=>{void navigate(url);}} /> : settingsRoute ? <SettingsReactView familyId={new URLSearchParams(path.split('?')[1] || '').has('family_id') ? Number(new URLSearchParams(path.split('?')[1] || '').get('family_id')) : null} onNavigate={(url)=>{void navigate(url);}} /> : inboxDetailRoute ? <InboxReviewReactView familyId={Number(inboxDetailRoute[1])} pendingId={Number(inboxDetailRoute[2])} onNavigate={(url)=>{void navigate(url);}} /> : patientNewRoute ? <PatientEditorReactView familyId={Number(patientNewRoute[1])} patient={null} onNavigate={(url)=>{void navigate(url);}} /> : patientEditRoute ? <PatientEditorReactView familyId={Number(patientEditRoute[1])} patient={decodeURIComponent(patientEditRoute[2])} onNavigate={(url)=>{void navigate(url);}} /> : documentEditRoute ? <DocumentEditorReactView familyId={Number(documentEditRoute[1])} documentId={Number(documentEditRoute[2])} onNavigate={(url)=>{void navigate(url);}} /> : inboxRoute ? <InboxReactView familyId={Number(inboxRoute[1])} onNavigate={(url)=>{void navigate(url);}} /> : memoryRouteData && memoryRouteData.familyId>0 && memoryRouteData.patient ? <PatientMemoryReactView familyId={memoryRouteData.familyId} patient={memoryRouteData.patient} onNavigate={(url)=>{void navigate(url);}} /> : patientRouteData ? <PatientReactView familyId={patientRouteData.familyId} patient={patientRouteData.patient} onAsk={(selectedIds) => {setPatientAssistantScope({familyId:patientRouteData.familyId,patient:patientRouteData.patient});setSelectedDocumentIds(selectedIds || []);setDocumentSelectionActive(Boolean(selectedIds?.length));setSmartConversation([]);setSmartQuery('');setSmartResult(null);setSmartError('');setSmartConsent(false);setSmartSearchOpen(true);}} /> : <div ref={contentRef} className="legacy-content" dangerouslySetInnerHTML={{ __html: screen?.html || '' }} />}
+        {loading && !screen ? <div className="skeleton"><div/><div/><div/></div> : path.split('?')[0] === '/' ? <HomeReactView familyId={new URLSearchParams(path.split('?')[1] || '').has('family_id') ? Number(new URLSearchParams(path.split('?')[1] || '').get('family_id')) : null} onNavigate={(url)=>{void navigate(url);}} onAsk={(query,selectedFamilyId)=>{autoSubmitPendingRef.current=true;setPatientAssistantScope(null);setAssistantFamilyId(selectedFamilyId);setDocumentSelectionActive(false);setSelectedDocumentIds([]);setSmartConversation([]);setSmartQuery(query);setSmartResult(null);setSmartError('');setSmartSearchOpen(true);}} /> : searchRoute ? <SearchReactView familyId={new URLSearchParams(path.split('?')[1] || '').has('family_id') ? Number(new URLSearchParams(path.split('?')[1] || '').get('family_id')) : null} onNavigate={(url)=>{void navigate(url);}} /> : settingsRoute ? <SettingsReactView familyId={new URLSearchParams(path.split('?')[1] || '').has('family_id') ? Number(new URLSearchParams(path.split('?')[1] || '').get('family_id')) : null} onNavigate={(url)=>{void navigate(url);}} /> : inboxDetailRoute ? <InboxReviewReactView familyId={Number(inboxDetailRoute[1])} pendingId={Number(inboxDetailRoute[2])} onNavigate={(url)=>{void navigate(url);}} /> : patientNewRoute ? <PatientEditorReactView familyId={Number(patientNewRoute[1])} patient={null} onNavigate={(url)=>{void navigate(url);}} /> : patientEditRoute ? <PatientEditorReactView familyId={Number(patientEditRoute[1])} patient={decodeURIComponent(patientEditRoute[2])} onNavigate={(url)=>{void navigate(url);}} /> : documentEditRoute ? <DocumentEditorReactView familyId={Number(documentEditRoute[1])} documentId={Number(documentEditRoute[2])} onNavigate={(url)=>{void navigate(url);}} /> : inboxRoute ? <InboxReactView familyId={Number(inboxRoute[1])} onNavigate={(url)=>{void navigate(url);}} /> : memoryRouteData && memoryRouteData.familyId>0 && memoryRouteData.patient ? <PatientMemoryReactView familyId={memoryRouteData.familyId} patient={memoryRouteData.patient} onNavigate={(url)=>{void navigate(url);}} /> : patientRouteData ? <PatientReactView familyId={patientRouteData.familyId} patient={patientRouteData.patient} onAsk={(selectedIds) => {setPatientAssistantScope({familyId:patientRouteData.familyId,patient:patientRouteData.patient});setSelectedDocumentIds(selectedIds || []);setDocumentSelectionActive(Boolean(selectedIds?.length));setSmartConversation([]);setSmartQuery('');setSmartResult(null);setSmartError('');setSmartSearchOpen(true);}} /> : <div ref={contentRef} className="legacy-content" dangerouslySetInnerHTML={{ __html: screen?.html || '' }} />}
         {loading && screen && <div className="loading-line"/>}
       </section>}
     </main>

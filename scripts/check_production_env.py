@@ -61,7 +61,11 @@ def validate(values, mode="production"):
             errors.append("Demo credentials must differ from the main web account.")
 
     if values.get("AI_TRACE_FULL_CONTENT_ENABLED", "false").strip().casefold() in {"1", "true", "yes", "on"}:
-        errors.append("AI_TRACE_FULL_CONTENT_ENABLED must be false for production; full medical prompts and answers would be written to plaintext logs.")
+        # Stage 0.1: the legacy flag is inert. `emit_full` has no plaintext path
+        # anymore; protected traces are encrypted at rest and fail closed. The
+        # flag can neither enable plaintext nor disable encryption, so it is no
+        # longer a production blocker.
+        pass
 
     backend = values.get("DOCUMENT_STORAGE_BACKEND", "").strip().casefold()
     if backend not in {"local", "yandex"}:

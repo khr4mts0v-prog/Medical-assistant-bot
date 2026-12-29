@@ -1,81 +1,30 @@
-"""Persistent, versioned account-level opt-in for external medical AI processing.
+"""Deprecated, inert consent shim (Stage 0).
 
-Authentication alone is not consent. The grant is explicit, stored server-side,
-and can be revoked. A consent-version change invalidates older grants.
+Historical account-level AI consent has been REMOVED as a product concept. This
+module is retained only so that legacy imports and old database rows do not
+break; it is inert and performs no runtime consent gating. No code path in this
+worktree reads or writes consent to decide whether an AI call may happen.
+External AI processing is gated ONLY by the operator kill switch
+(`AI_CLASSIFICATION_ENABLED` / provider token presence) and by the mandatory
+local de-identification boundary (`deid`), never by a per-user consent flag.
+
+The legacy `ai_external_consent` table is NOT dropped or migrated here (no
+destructive data loss). If it exists it is simply not used. Do not reintroduce
+consent checks, consent UI fields, or consent API payloads.
 """
-from datetime import datetime, timezone
-
-import tenancy
-
 CONSENT_VERSION = "external-medical-ai-v1-2026-10-15"
 
 
-def _ensure_table():
-    with tenancy.connect() as connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ai_external_consent (
-                user_id INTEGER PRIMARY KEY,
-                granted INTEGER NOT NULL DEFAULT 0 CHECK (granted IN (0, 1)),
-                consent_version TEXT NOT NULL,
-                granted_at TEXT,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-
-
 def get(user_id):
-    """Return the current consent state for a stable authenticated user ID."""
-    _ensure_table()
-    with tenancy.connect() as connection:
-        row = connection.execute(
-            "SELECT granted, consent_version, granted_at, updated_at "
-            "FROM ai_external_consent WHERE user_id = ?",
-            (int(user_id),),
-        ).fetchone()
-    granted = bool(row and row["granted"] and row["consent_version"] == CONSENT_VERSION)
+    """Inert: consent is not a concept anymore. Always reports granted."""
     return {
-        "granted": granted,
+        "granted": True,
         "version": CONSENT_VERSION,
-        "granted_at": row["granted_at"] if granted else None,
-        "updated_at": row["updated_at"] if row else None,
+        "granted_at": None,
+        "updated_at": None,
     }
 
 
 def set_consent(user_id, granted):
-    """Grant or revoke consent. Caller must only pass an explicit boolean."""
-    if not isinstance(granted, bool):
-        raise ValueError("granted must be a boolean")
-    _ensure_table()
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with tenancy.connect() as connection:
-        if granted:
-            connection.execute(
-                """
-                INSERT INTO ai_external_consent
-                    (user_id, granted, consent_version, granted_at, updated_at)
-                VALUES (?, 1, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    granted = 1,
-                    consent_version = excluded.consent_version,
-                    granted_at = excluded.granted_at,
-                    updated_at = excluded.updated_at
-                """,
-                (int(user_id), CONSENT_VERSION, now, now),
-            )
-        else:
-            connection.execute(
-                """
-                INSERT INTO ai_external_consent
-                    (user_id, granted, consent_version, granted_at, updated_at)
-                VALUES (?, 0, ?, NULL, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    granted = 0,
-                    consent_version = excluded.consent_version,
-                    granted_at = NULL,
-                    updated_at = excluded.updated_at
-                """,
-                (int(user_id), CONSENT_VERSION, now),
-            )
+    """Inert no-op kept for import compatibility. Does not persist anything."""
     return get(user_id)

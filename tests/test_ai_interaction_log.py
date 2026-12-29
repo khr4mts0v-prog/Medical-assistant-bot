@@ -29,6 +29,18 @@ class AIInteractionLogTests(unittest.TestCase):
         self.assertEqual(payload["answer"], "Краткий ответ")
         self.assertEqual(row["duration_ms"], 42)
 
+    def test_query_over_1200_characters_is_preserved_without_truncation(self):
+        family_id = tenancy.create_family("Long query journal test", 9003)
+        long_query = "В" * 5000
+        ai_interaction_log.record(family_id=family_id, actor_id=9003,
+            query=long_query, answer="Ответ", mode="analysis",
+            provider="test-provider", model="test-model")
+        with tenancy.connect() as conn:
+            row = conn.execute("SELECT payload_enc FROM ai_interaction_logs WHERE family_id=?", (family_id,)).fetchone()
+        payload = json.loads(tenancy.cipher().decrypt(bytes(row["payload_enc"])).decode())
+        self.assertEqual(payload["query"], long_query)
+        self.assertEqual(len(payload["query"]), 5000)
+
     def test_answer_over_8000_characters_is_preserved_in_encrypted_journal(self):
         family_id = tenancy.create_family("Long answer journal test", 9002)
         long_answer = "Б" * 9500

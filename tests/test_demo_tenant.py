@@ -51,7 +51,7 @@ class DemoTenantTests(unittest.TestCase):
         self.assertEqual(db.family_document_count(fid), 2)
 
 
-    def test_http_upload_ai_consent_and_expired_file_cleanup(self):
+    def test_http_upload_ai_classification_runs_without_consent_field_and_expired_file_cleanup(self):
         import webapp
         client = TestClient(webapp.app, base_url="https://archive.example")
         with patch.object(webapp, "DEMO_USERNAME", "test"), \
@@ -64,20 +64,23 @@ class DemoTenantTests(unittest.TestCase):
              patch.object(webapp, "extract_registered_patient", return_value="Test Patient"), \
              patch.object(webapp, "extract_patient_birth_date", return_value=None), \
              patch.object(webapp, "extract_keywords", return_value=["гемоглобин"]), \
-             patch.object(webapp, "classify_with_ai", side_effect=lambda text, analysis: dict(analysis)) as classifier:
+             patch.object(webapp, "classify_with_ai", side_effect=lambda text, analysis, **kwargs: dict(analysis)) as classifier:
             client.get("/", auth=("test", "test"))
             cookie = client.cookies.get("medical_demo_session")
             demo_uid = -(webapp.DEMO_UID_FLOOR + int(hashlib.sha256(cookie.encode()).hexdigest()[:14], 16))
             fid = tenancy.families_for_user(demo_uid)[0]["id"]
             client.post(f"/families/{fid}/patients", data={"name": "Test Patient"}, auth=("test", "test"))
-            first = client.post("/upload", data={"family_id": str(fid), "ai_consent": "false"},
+            # Stage 0: no consent field exists. AI classification is governed only by the
+            # operator kill switch AI_CLASSIFICATION_ENABLED (default on), so the classifier
+            # runs on every upload path.
+            first = client.post("/upload", data={"family_id": str(fid)},
                                 files=[("files", ("first.pdf", b"first document", "application/pdf"))], auth=("test", "test"))
             self.assertEqual(first.status_code, 200)
-            classifier.assert_not_called()
-            second = client.post("/upload", data={"family_id": str(fid), "ai_consent": "true"},
+            self.assertEqual(classifier.call_count, 1)
+            second = client.post("/upload", data={"family_id": str(fid)},
                                  files=[("files", ("second.pdf", b"second document", "application/pdf"))], auth=("test", "test"))
             self.assertEqual(second.status_code, 200)
-            classifier.assert_called_once()
+            self.assertEqual(classifier.call_count, 2)
             self.assertEqual(db.family_document_count(fid), 2)
 
         demo_dir = local_storage.DATA_ROOT / f"family_{fid}"

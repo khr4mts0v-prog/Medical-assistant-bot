@@ -8,7 +8,7 @@ import hmac
 import json
 import secrets
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 import re
 from typing import Any
@@ -229,7 +229,7 @@ def _build_snapshot(fid: int, patient: str, rows: list[dict], profile: dict | No
             "name": patient,
             "birth_date": _clean_text((profile or {}).get("birth_date"), 40) or None,
         },
-        "generated_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+        "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "document_count": len(records),
         "documents": records[:500],
         "diagnoses_mentioned": diagnoses[:300],
@@ -279,7 +279,7 @@ def refresh(fid: int, patient: str) -> dict:
         {},
     )
     snapshot, source_ids, fingerprint = _build_snapshot(fid, patient, rows, profile)
-    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     crypt = tenancy.cipher()
     with tenancy.connect() as conn:
         existing = conn.execute(
@@ -415,7 +415,7 @@ def add_manual_fact(fid: int, patient: str, text: str, category: str,
         raise ValueError("Пациент не найден в этом семейном архиве")
     payload = _manual_payload(text, category, fact_date)
     encrypted = tenancy.cipher().encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     with tenancy.connect() as conn:
         cur = conn.execute(
             """INSERT INTO patient_memory_manual_facts
@@ -433,7 +433,7 @@ def update_manual_fact(fid: int, patient: str, fact_id: int, text: str,
         raise ValueError("Пациент не найден в этом семейном архиве")
     payload = _manual_payload(text, category, fact_date)
     encrypted = tenancy.cipher().encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     with tenancy.connect() as conn:
         cur = conn.execute(
             """UPDATE patient_memory_manual_facts SET payload_enc=?,updated_by=?,updated_at=?
@@ -496,7 +496,7 @@ def save_edit(fid: int, patient: str, fact_key: str, action: str,
             payload["unit"] = _clean_text(unit, 80)
     crypt = tenancy.cipher()
     encrypted = crypt.encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     with tenancy.connect() as conn:
         conn.execute(
             """INSERT INTO patient_memory_edits(family_id,patient_id,fact_key,source_document_id,payload_enc,updated_at)
@@ -508,7 +508,7 @@ def save_edit(fid: int, patient: str, fact_key: str, action: str,
         )
 
 def to_context(snapshot: dict, max_chars: int = 8500) -> str:
-    """Format memory for a consented model request, retaining source IDs for citations."""
+    """Format memory for a model request behind the mandatory de-id boundary, retaining source IDs for citations."""
     lines = [
         "СТРУКТУРИРОВАННАЯ ПАМЯТЬ ПАЦИЕНТА (производная от документов; не считать диагнозы независимо подтверждёнными):",
         "Пациент: " + str(snapshot.get("patient") or "не указан"),
@@ -749,9 +749,9 @@ def propose_fact(
                 if prior_payload.get("memory_key") == memory_key:
                     conn.execute(
                         "UPDATE patient_memory_proposals SET status='rejected',updated_at=? WHERE id=? AND status='pending'",
-                        (datetime.utcnow().replace(microsecond=0).isoformat() + "Z", int(prior["id"])),
+                        (datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"), int(prior["id"])),
                     )
-        now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         cur = conn.execute(
             "INSERT INTO patient_memory_proposals "
             "(family_id,patient_id,payload_enc,source_document_id,status,created_by,created_at,updated_at) "
@@ -793,7 +793,7 @@ def accept_proposal(fid: int, patient: str, proposal_id: int, actor_id: int) -> 
     pid = db.patient_id(fid, patient)
     if pid is None:
         raise ValueError("Пациент не найден в этом семейном архиве")
-    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     with tenancy.connect() as conn:
         row = conn.execute(
             "SELECT id,family_id,patient_id,payload_enc,status FROM patient_memory_proposals "
@@ -841,7 +841,7 @@ def reject_proposal(fid: int, patient: str, proposal_id: int) -> None:
     pid = db.patient_id(int(fid), patient)
     if pid is None:
         raise ValueError("Пациент не найден в этом семейном архиве")
-    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     with tenancy.connect() as conn:
         cur = conn.execute(
             "UPDATE patient_memory_proposals SET status='rejected',updated_at=? "
@@ -896,7 +896,7 @@ def add_manual_fact(
     payload = _legacy_manual_payload(text, category, fact_date)
     payload.update({"memory_key": memory_key, "source": _clean_source(source), "origin": str(origin or "user_entered")[:40]})
     encrypted = _encode_payload(payload)
-    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     with tenancy.connect() as conn:
         cur = conn.execute(
             "INSERT INTO patient_memory_manual_facts "
@@ -931,7 +931,7 @@ def update_manual_fact(
             if key in old:
                 payload[key] = old[key]
         encrypted = _encode_payload(payload)
-        now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         conn.execute(
             "UPDATE patient_memory_manual_facts SET payload_enc=?,updated_by=?,updated_at=? "
             "WHERE id=? AND family_id=? AND patient_id=? AND status='active'",

@@ -1,7 +1,8 @@
 """Conservative discovery of explicitly referenced companion documents.
 
 The matcher only follows references found in documents already selected for a user's
-consented analysis. It does not infer that an unmentioned document is missing.
+analysis. It does not infer that an unmentioned document is missing. Analysis of any
+outbound text happens behind the mandatory local de-identification boundary.
 """
 import re
 from typing import Any

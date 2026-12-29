@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy only the web service from origin/release-web-2026-10.
+# Deploy only the web service from the explicitly reviewed release branch.
 # Run as root (for Docker); never stashes, resets, or checks out the source working tree.
 set -Eeuo pipefail
 
@@ -22,7 +22,7 @@ echo "Full deployment log: $LOG_FILE"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_ROOT="${SOURCE_ROOT:-$(git -C "$SCRIPT_DIR/.." rev-parse --show-toplevel)}"
-RELEASE_BRANCH="${RELEASE_BRANCH:-release/web-2026-10}"
+RELEASE_BRANCH="${RELEASE_BRANCH:-release/web-2026-12-29}"
 DEPLOY_WORKTREE="${DEPLOY_WORKTREE:-/opt/medical-archive-release}"
 BACKUP_ROOT="${BACKUP_ROOT:-/opt/medical-archive-backups}"
 DB_FILE="$SOURCE_ROOT/data/archive.sqlite3"

@@ -50,11 +50,14 @@ class ProductionEnvironmentPreflightTests(unittest.TestCase):
         self.assertTrue(any("FERNET_KEY" in error for error in errors))
         self.assertTrue(any("DEMO_USERNAME" in error for error in errors))
 
-    def test_rejects_full_content_ai_trace_logging(self):
+    def test_legacy_trace_flag_is_inert_no_plaintext_path(self):
         env = self.valid_env()
         env["AI_TRACE_FULL_CONTENT_ENABLED"] = "true"
         errors = preflight.validate(env)
-        self.assertTrue(any("AI_TRACE_FULL_CONTENT_ENABLED" in error for error in errors))
+        self.assertFalse(any("AI_TRACE_FULL_CONTENT_ENABLED" in error for error in errors),
+                         "the legacy full-content flag is inert and must not fail production preflight")
+        self.assertFalse(any("plaintext" in error for error in errors),
+                         "no plaintext trace path can exist anymore, even with the legacy flag true")
 
     def test_env_parser_and_permissions_check_do_not_print_secret_values(self):
         env = self.valid_env()

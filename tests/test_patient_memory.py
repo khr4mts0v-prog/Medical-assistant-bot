@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from cryptography.fernet import Fernet
 
@@ -291,7 +292,7 @@ class PatientMemoryTests(unittest.TestCase):
 
     def test_fresh_identical_measurement_does_not_need_an_update_proposal(self):
         patient_memory.add_manual_fact(
-            self.family, self.patient, "Вес: 15 кг", "note", "2026-10-16", 1001,
+            self.family, self.patient, "Вес: 15 кг", "note", date.today().isoformat(), 1001,
             memory_key="weight_kg",
         )
         self.assertFalse(patient_memory.should_propose_measurement(

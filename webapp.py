@@ -112,10 +112,10 @@ def _safe_next_path(value):
     value=str(value or "/")
     return value if value.startswith("/") and not value.startswith("//") and "\r" not in value and "\n" not in value else "/"
 
-def _login_html(next_path="/", error="", status=200, consent_checked=False):
+def _login_html(next_path="/", error="", status=200):
     target=html.escape(_safe_next_path(next_path),quote=True)
     message=f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
-    body='''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0755e8"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/app-icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><title>Вход · Медицинский архив</title><style>:root{color-scheme:light;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f2f6ff;color:#172b4d}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px}.card{width:min(100%,420px);padding:28px;border:1px solid #dce7f8;border-radius:24px;background:#fff;box-shadow:0 18px 60px #153b7814}.brand{display:flex;align-items:center;gap:12px;margin-bottom:24px;font-weight:750;font-size:1.1rem}.brand img{width:52px;height:52px;border-radius:14px;background:#0755e8}h1{font-size:1.65rem;letter-spacing:-.04em;margin:0 0 8px}p{color:#60718d;line-height:1.5}label{display:block;font-weight:650;margin:16px 0 6px}input{width:100%;padding:13px 14px;border:1px solid #d5e0f0;border-radius:12px;font:inherit;min-height:48px}button{width:100%;margin-top:22px;padding:13px;border:0;border-radius:12px;background:#0755e8;color:#fff;font:inherit;font-weight:700;min-height:48px}.error{padding:12px;border-radius:10px;background:#fff0f0;color:#a32424}</style></head><body><main class="card"><div class="brand"><img src="/app-icon.svg" alt=""><span>Medical Assistant</span></div><h1>Войти в архив</h1><p>Войдите, чтобы открыть семейный медицинский архив.</p>'''+message+'''<form method="post" action="/auth/login"><input type="hidden" name="next" value="'''+target+'''"><label for="username">Логин</label><input id="username" name="username" autocomplete="username" required autofocus><label for="password">Пароль</label><input id="password" name="password" type="password" autocomplete="current-password" required><label style="display:flex;gap:10px;align-items:flex-start;font-weight:500;line-height:1.45"><input type="checkbox" name="ai_consent" value="yes" style="width:20px;min-height:20px;flex:0 0 20px;margin-top:2px">Разрешаю передавать мой вопрос и релевантные медицинские фрагменты внешнему ИИ для подготовки ответа. Согласие можно отозвать в настройках. Без отметки общий вход в архив также доступен.</label><button type="submit">Войти</button></form></main></body></html>'''
+    body='''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0755e8"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/app-icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><title>Вход · Медицинский архив</title><style>:root{color-scheme:light;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f2f6ff;color:#172b4d}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px}.card{width:min(100%,420px);padding:28px;border:1px solid #dce7f8;border-radius:24px;background:#fff;box-shadow:0 18px 60px #153b7814}.brand{display:flex;align-items:center;gap:12px;margin-bottom:24px;font-weight:750;font-size:1.1rem}.brand img{width:52px;height:52px;border-radius:14px;background:#0755e8}h1{font-size:1.65rem;letter-spacing:-.04em;margin:0 0 8px}p{color:#60718d;line-height:1.5}label{display:block;font-weight:650;margin:16px 0 6px}input{width:100%;padding:13px 14px;border:1px solid #d5e0f0;border-radius:12px;font:inherit;min-height:48px}button{width:100%;margin-top:22px;padding:13px;border:0;border-radius:12px;background:#0755e8;color:#fff;font:inherit;font-weight:700;min-height:48px}.error{padding:12px;border-radius:10px;background:#fff0f0;color:#a32424}</style></head><body><main class="card"><div class="brand"><img src="/app-icon.svg" alt=""><span>Medical Assistant</span></div><h1>Войти в архив</h1><p>Войдите, чтобы открыть семейный медицинский архив.</p>'''+message+'''<form method="post" action="/auth/login"><input type="hidden" name="next" value="'''+target+'''"><label for="username">Логин</label><input id="username" name="username" autocomplete="username" required autofocus><label for="password">Пароль</label><input id="password" name="password" type="password" autocomplete="current-password" required><button type="submit">Войти</button></form></main></body></html>'''
     return HTMLResponse(body,status_code=status,headers={"Cache-Control":"no-store"})
 WEB_USERNAME=os.getenv("WEB_USERNAME","").strip()
 WEB_PASSWORD=os.getenv("WEB_PASSWORD","")
@@ -312,7 +312,7 @@ def login_page(request:Request,next_path:str="/"):
     return _login_html(next_path)
 
 @app.post("/auth/login",include_in_schema=False)
-def create_login_session(request:Request,username:str=Form(...),password:str=Form(...),next_path:str=Form("/",alias="next"),ai_consent_granted:str=Form("",alias="ai_consent")):
+def create_login_session(request:Request,username:str=Form(...),password:str=Form(...),next_path:str=Form("/",alias="next")):
     if not _session_signing_key():
         return _login_html(next_path,"Сессии не настроены. Администратору необходимо задать WEB_SESSION_SECRET длиной не менее 32 символов.",503)
     credentials=HTTPBasicCredentials(username=username,password=password)
@@ -325,9 +325,6 @@ def create_login_session(request:Request,username:str=Form(...),password:str=For
         uid=current_user(request,credentials)
     except HTTPException:
         return _login_html(next_path,"Неверный логин или пароль.",401)
-    if ai_consent_granted == "yes":
-        import ai_consent
-        ai_consent.set_consent(uid, True)
     try:
         token=_make_session(uid)
     except RuntimeError:
@@ -610,7 +607,7 @@ def home(request:Request,family_id:int|None=None,uid:int=Depends(current_user)):
     b=[]
     upload_ui_limit_mb=min(MAX_UPLOAD_MB, DEMO_MAX_UPLOAD_MB) if is_demo_user(uid) else MAX_UPLOAD_MB
     if is_demo_user(uid):
-        b.append('<div class="notice-warning"><strong>Демо-режим.</strong> Используйте только тестовые документы. Все данные демо-архива автоматически удаляются примерно через 2 часа после последней загрузки. ИИ-классификация отправляет OCR-текст внешнему провайдеру только после отдельного согласия.</div>')
+        b.append('<div class="notice-warning"><strong>Демо-режим.</strong> Используйте только тестовые документы. Все данные демо-архива автоматически удаляются примерно через 2 часа после последней загрузки. OCR выполняется локально; перед любой внешней ИИ-передачей данные проходят обязательную локальную де-идентификацию; небезопасные или необрабатываемые данные не отправляются.</div>')
     if fs:
         selected_for_actions = f["id"] if f else fs[0]["id"]
         pending_for_actions = len(db.pending_documents(selected_for_actions))
@@ -631,7 +628,7 @@ def home(request:Request,family_id:int|None=None,uid:int=Depends(current_user)):
         )
         b.append(
             '<div class="card upload-dropzone" id="quick-upload"><div style="font-size:42px;color:#3478df">⇧</div><h2>Добавить документы</h2><p class="muted">PDF, фотографии и сканы. Можно выбрать несколько файлов сразу.</p>'
-            '<p class="muted">Статус обновляется после передачи файла и завершения распознавания и классификации.</p><label id="upload-consent-label" style="display:block;font-weight:400"><input id="ai-classification-consent" type="checkbox" style="width:auto;min-height:auto"> Разрешаю отправить OCR-текст внешнему ИИ для уточнения типа документа</label>'
+            '<p class="muted">Статус обновляется после передачи файла и завершения распознавания и классификации.</p>'
             '<select id="upload-family" hidden aria-hidden="true">' + upload_options + '</select>'
             '<input id="upload-files" type="file" accept="image/*,application/pdf,.tif,.tiff,.bmp" multiple hidden>' '<button type="button" id="choose-files">＋ Выбрать документы</button>'
             '<div id="upload-queue" aria-live="polite"></div>'
@@ -639,7 +636,7 @@ def home(request:Request,family_id:int|None=None,uid:int=Depends(current_user)):
             '<script>(function(){const input=document.getElementById("upload-files"),queue=document.getElementById("upload-queue"),family=document.getElementById("upload-family");let items=[],seq=0;document.getElementById("choose-files").addEventListener("click",function(){input.click()});'
             'function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;"}[c]})}'
             'function render(){queue.innerHTML=items.map(function(x){return \'<div class="upload-item"><div class="upload-top"><div class="upload-name"><strong>\'+esc(x.file.name)+\'</strong><div class="upload-status">\'+(x.file.size/1048576).toFixed(2)+\' МБ · \'+esc(x.status)+\'</div></div><button class="upload-remove" type="button" data-remove="\'+x.id+\'" aria-label="Убрать файл из списка">×</button></div><div class="upload-track"><div class="upload-fill" style="width:\'+x.progress+\'%"></div></div><small>\'+x.progress+\'%</small></div>\'}).join("");queue.querySelectorAll("[data-remove]").forEach(function(b){b.addEventListener("click",function(){const id=Number(b.dataset.remove),item=items.find(function(x){return x.id===id});if(item&&item.xhr){item.cancelled=true;item.status="Отменено в браузере; результат сервера неизвестен";item.xhr.abort()}items=items.filter(function(x){return x.id!==id});render()})})}window.addEventListener("beforeunload",function(e){if(items.some(function(x){return x.xhr&&!x.cancelled})){e.preventDefault();e.returnValue=""}});'
-            'function upload(item){item.status="Загрузка";const xhr=new XMLHttpRequest(),form=new FormData();item.xhr=xhr;form.append("family_id",family.value);form.append("files",item.file,item.file.name);form.append("ai_consent",document.getElementById("ai-classification-consent")?.checked?"true":"false");xhr.open("POST","/upload");xhr.upload.onprogress=function(e){if(e.lengthComputable){item.progress=Math.round(e.loaded/e.total*100);item.status=item.progress>=100?"Передан · обработка на сервере":"Загрузка";render()}};xhr.onload=function(){item.xhr=null;if(item.cancelled)return;item.progress=100;const body=(xhr.responseText||"").toLowerCase();if(xhr.status>=200&&xhr.status<300){if(body.includes("добавлен во входящие"))item.status="100% · OCR завершён · нужна ручная проверка";else if(body.includes("документ сохранён")||body.includes("файл уже есть в индексе"))item.status="100% · OCR и классификация завершены";else if(body.includes("дубликат")||body.includes("уже сохранён в архиве"))item.status="100% · дубликат";else {item.progress=95;item.status="Передан серверу · результат обработки не подтверждён"}}else {item.progress=Math.min(item.progress,95);item.status="Ошибка HTTP "+xhr.status}render()};xhr.onerror=function(){item.xhr=null;if(!item.cancelled){item.status="Ошибка сети";render()}};xhr.onabort=function(){item.xhr=null};xhr.send(form)}'
+            'function upload(item){item.status="Загрузка";const xhr=new XMLHttpRequest(),form=new FormData();item.xhr=xhr;form.append("family_id",family.value);form.append("files",item.file,item.file.name);xhr.open("POST","/upload");xhr.upload.onprogress=function(e){if(e.lengthComputable){item.progress=Math.round(e.loaded/e.total*100);item.status=item.progress>=100?"Передан · обработка на сервере":"Загрузка";render()}};xhr.onload=function(){item.xhr=null;if(item.cancelled)return;item.progress=100;const body=(xhr.responseText||"").toLowerCase();if(xhr.status>=200&&xhr.status<300){if(body.includes("добавлен во входящие"))item.status="100% · OCR завершён · нужна ручная проверка";else if(body.includes("документ сохранён")||body.includes("файл уже есть в индексе"))item.status="100% · OCR и классификация завершены";else if(body.includes("дубликат")||body.includes("уже сохранён в архиве"))item.status="100% · дубликат";else {item.progress=95;item.status="Передан серверу · результат обработки не подтверждён"}}else {item.progress=Math.min(item.progress,95);item.status="Ошибка HTTP "+xhr.status}render()};xhr.onerror=function(){item.xhr=null;if(!item.cancelled){item.status="Ошибка сети";render()}};xhr.onabort=function(){item.xhr=null};xhr.send(form)}'
             r'input.addEventListener("change",function(){const selected=Array.from(input.files||[]);input.value="";selected.forEach(function(file){const item={id:++seq,file:file,status:"В очереди",progress:0,xhr:null,cancelled:false};if(!/\.(pdf|png|jpe?g|webp|tiff?|bmp)$/i.test(file.name)){item.status="Формат не поддерживается";item.progress=0;items.push(item);render();return}if(file.size>'+str(upload_ui_limit_mb*1024*1024)+'){item.status="Превышен лимит размера";items.push(item);render();return}items.push(item);render();upload(item)})});'
             '})();</script>'
         )
@@ -659,7 +656,6 @@ def home(request:Request,family_id:int|None=None,uid:int=Depends(current_user)):
             b.append(f'<a class="patient-card" href="/families/{fid}/patients/{ep}"><span class="patient-avatar">{html.escape((short_patient[:1] or "П").upper())}</span><span><strong>{html.escape(short_patient)}</strong><br><small class="muted">{format_document_count(doc_count)}</small></span></a>')
         b.append('</div>')
     b.append('<div class="card" id="family-settings"><h2>Настройки архива</h2><form method="post" action="/families"><label>Название нового семейного архива<br><input name="name" required maxlength="80"></label> <button>Создать архив</button></form></div>')
-    b.append('<div class="warn"><strong>Важно:</strong> не загружайте реальные медицинские документы до настройки резервного копирования и полной проверки прав доступа.</div>')
     return page("Главная","".join(b))
 
 
@@ -885,7 +881,6 @@ def archive_settings(family_id:int|None=None,updated:int=0,uid:int=Depends(curre
         if not tenancy.disk_connected(int(f["id"])): body.append('<p><a class="button-link" href="/families/'+str(int(f["id"]))+'/connect-disk">Подключить Яндекс Диск</a></p>')
     else:
         body.append('<p class="muted">Подключение Яндекс Диска добавим отдельным этапом, сохранив локальное хранилище как текущий рабочий вариант.</p>')
-    body.append('</section><section class="card"><h2>Резервное копирование</h2><p>Перед загрузкой реальных медицинских документов проверьте наличие внешней резервной копии и возможность восстановления.</p></section>')
     return page("Настройки архива","".join(body))
 
 @app.post("/settings",response_class=HTMLResponse)
@@ -1118,7 +1113,7 @@ def patient_page(fid:int,patient:str,q:str="",view:str="timeline",deleted:int=0,
     if STORAGE_BACKEND == "yandex" and not is_demo_user(uid) and not tenancy.disk_connected(fid):
         b.append(f'<div class="card"><a href="/families/{fid}/connect-disk">Подключить Яндекс Диск</a></div>')
     else:
-        b.append(f'<div class="card" id="patient-upload"><h3>Добавить документы</h3><form method="post" enctype="multipart/form-data" action="/families/{fid}/patients/{html.escape(patient,quote=True)}/upload"><input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp" required><label style="font-weight:400"><input type="checkbox" name="ai_consent" value="true" style="width:auto;min-height:auto"> Разрешаю отправить OCR-текст внешнему ИИ для уточнения типа документа</label><button type="submit">Загрузить и распознать</button></form><small class="muted">PDF и изображения · до {upload_ui_limit_mb} МБ на файл</small></div>')
+        b.append(f'<div class="card" id="patient-upload"><h3>Добавить документы</h3><form method="post" enctype="multipart/form-data" action="/families/{fid}/patients/{html.escape(patient,quote=True)}/upload"><input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp" required><button type="submit">Загрузить и распознать</button></form><small class="muted">PDF и изображения · до {upload_ui_limit_mb} МБ на файл</small></div>')
     b.append('<nav class="tabs" aria-label="Вид документов">')
     b.append(f'<a class="tab {"active" if view=="timeline" else ""}" href="{base}?view=timeline&q={quote(q)}">Хронология</a><a class="tab {"active" if view=="tree" else ""}" href="{base}?view=tree&q={quote(q)}">Дерево документов</a></nav>')
     if not rows: b.append('<div class="card"><p>Документы не найдены.</p><p class="muted">Попробуйте изменить запрос или загрузить документ.</p></div>')
@@ -1444,7 +1439,7 @@ def save_document_edit(fid:int,doc_id:int,kind:str=Form(...),title:str=Form(...)
     return RedirectResponse("/families/"+str(fid)+"/patients/"+str(d.get("patient") or ""),status_code=303)
 
 @app.post("/upload", response_class=HTMLResponse)
-def upload_inbox(family_id:int=Form(...), files:list[UploadFile]=File(...), ai_consent:bool=Form(False), uid:int=Depends(current_user)):
+def upload_inbox(family_id:int=Form(...), files:list[UploadFile]=File(...), uid:int=Depends(current_user)):
     """Batch inbox upload: infer patient from OCR, never guess when matching is ambiguous."""
     f=family(family_id,uid)
     if is_demo_user(uid):
@@ -1494,9 +1489,9 @@ def upload_inbox(family_id:int=Form(...), files:list[UploadFile]=File(...), ai_c
                     continue
                 text=ocr_file(str(local))
                 analysis=analyze_document(text)
-                if ai_consent and os.getenv("AI_CLASSIFICATION_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
+                if os.getenv("AI_CLASSIFICATION_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
                     try:
-                        analysis=classify_with_ai(text, analysis)
+                        analysis=classify_with_ai(text, analysis, family_id=family_id, actor_id=uid)
                     except Exception as exc:
                         logging.warning("AI classification unavailable (%s); retaining local classification", type(exc).__name__)
                 patient=extract_registered_patient(text,roster)
@@ -1523,7 +1518,8 @@ def upload_inbox(family_id:int=Form(...), files:list[UploadFile]=File(...), ai_c
                     continue
                 kind=analysis["primary_type"]
                 keywords=extract_keywords(text,analysis)
-                date=parse_date_from_text(text)
+                from document_metadata import extract_document_date
+                date=extract_document_date(text) or "не определена"
                 if db.document_exists(family_id,patient,digest):
                     results.append('<li><strong>'+html.escape(name)+'</strong>: дубликат — уже есть у пациента '+html.escape(patient)+'.</li>')
                     continue
@@ -1791,7 +1787,7 @@ def pending_document_review_api(fid:int,pending_id:int,uid:int=Depends(current_u
         "patient_options":patients,"kinds":[{"value":k,"label":labels.get(k,k[:1].upper()+k[1:])} for k in kinds],
         "kind":current_kind if current_kind in kinds else "не определено",
         "title":str(analysis.get("display_title") or analysis.get("primary_type") or d.get("name") or "Документ"),
-        "date":"","preview_url":f"/families/{fid}/inbox/{pending_id}/preview",
+        "date":(__import__("document_metadata").extract_document_date(d.get("text") or "") or ""),"preview_url":f"/families/{fid}/inbox/{pending_id}/preview",
         "preview_kind":preview_kind,"page_count":page_count}
 
 
@@ -1826,7 +1822,8 @@ def review_pending_document(fid:int,pending_id:int,uid:int=Depends(current_user)
         preview=""
     body=f'<p><a href="/families/{fid}/inbox">← К входящим</a></p><h2>Классификация документа</h2><div class="card pending-review-card"><strong>Файл:</strong> {html.escape(d["name"])}{preview}<details><summary>Показать OCR-текст</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{html.escape(_format_ocr_preview(d.get("text"))[:12000])}</pre></details></div>'
     body+=f'<p><a href="/families/{fid}/patients/new">＋ Добавить пациента</a></p>'
-    body+=f'<form class="pending-classification-form" method="post" action="/families/{fid}/inbox/{pending_id}/assign"><label>Пациент<br><select name="patient" required>{patient_options}</select></label><label>Тип документа<br><select name="kind" required>{kind_options}</select></label><label>Название в архиве<br><input name="title" required maxlength="180" value="{html.escape(str(d["analysis"].get("display_title") or d["analysis"].get("primary_type") or d["name"]),quote=True)}"></label><label>Дата документа (ДД-ММ-ГГГГ)<br><input name="date" placeholder="17-03-2025" maxlength="10"></label><p><button type="submit">Сохранить в историю пациента</button></p></form>'
+    suggested_date=__import__("document_metadata").extract_document_date(d.get("text") or "") or ""
+    body+=f'<form class="pending-classification-form" method="post" action="/families/{fid}/inbox/{pending_id}/assign"><label>Пациент<br><select name="patient" required>{patient_options}</select></label><label>Тип документа<br><select name="kind" required>{kind_options}</select></label><label>Название в архиве<br><input name="title" required maxlength="180" value="{html.escape(str(d["analysis"].get("display_title") or d["analysis"].get("primary_type") or d["name"]),quote=True)}"></label><label>Дата документа (ДД-ММ-ГГГГ)<br><input name="date" value="{html.escape(suggested_date,quote=True)}" placeholder="17-03-2025" maxlength="10"></label><p><button type="submit">Сохранить в историю пациента</button></p></form>'
     body+=f'<form class="pending-delete-form" method="post" action="/families/{fid}/inbox/{pending_id}/delete" onsubmit="return confirm(\'Удалить этот документ из входящих без возможности восстановления?\')"><input type="hidden" name="confirm" value="yes"><button type="submit">Удалить документ</button></form>'
     return page("Ручная классификация",body)
 
@@ -1907,10 +1904,10 @@ def assign_pending_document(fid:int,pending_id:int,patient:str=Form(...),kind:st
         db.delete_pending_doc(fid,pending_id)
         if storage_backend=="yandex":
             hp=Path(td)/"history.txt"; hp.write_text(db.history(fid,patient),encoding="utf-8"); disk.upload_file(str(hp),folder+"/history.txt")
-    return RedirectResponse(f"/families/{fid}/patients/{patient}",status_code=303)
+    return RedirectResponse(f"/families/{fid}/inbox",status_code=303)
 
 @app.post("/families/{fid}/patients/{patient}/upload",response_class=HTMLResponse)
-def upload(fid:int,patient:str,file:UploadFile=File(...),ai_consent:bool=Form(False),uid:int=Depends(current_user)):
+def upload(fid:int,patient:str,file:UploadFile=File(...),uid:int=Depends(current_user)):
     family(fid,uid)
     storage_backend = "local" if is_demo_user(uid) else STORAGE_BACKEND
     upload_limit_mb = min(MAX_UPLOAD_MB, DEMO_MAX_UPLOAD_MB) if is_demo_user(uid) else MAX_UPLOAD_MB
@@ -1938,14 +1935,15 @@ def upload(fid:int,patient:str,file:UploadFile=File(...),ai_consent:bool=Form(Fa
         try:
             text=ocr_file(str(local))
             analysis=analyze_document(text)
-            if ai_consent and os.getenv("AI_CLASSIFICATION_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
+            if os.getenv("AI_CLASSIFICATION_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
                 try:
-                    analysis=classify_with_ai(text, analysis)
+                    analysis=classify_with_ai(text, analysis, family_id=fid, actor_id=uid)
                 except Exception as exc:
                     logging.warning("AI classification unavailable (%s); retaining local classification", type(exc).__name__)
             kind=analysis["primary_type"]
             keywords=extract_keywords(text,analysis)
-            date=parse_date_from_text(text)
+            from document_metadata import extract_document_date
+            date=extract_document_date(text) or "не определена"
             digest=hashlib.sha256(local.read_bytes()).hexdigest()
             ex=normalize_extension(name)
             if db.document_exists(fid,patient,digest):

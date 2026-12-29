@@ -6,43 +6,65 @@ from tenancy import connect, init as init_tenancy, cipher
 
 def init():
     init_tenancy()
-    # Preserve a previous single-family database instead of crashing on its old schema.
-    # It is deliberately not auto-assigned to a family because ownership is unknown.
-    with connect() as c:
-        tables={r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "patients" in tables:
-            cols={r["name"] for r in c.execute("PRAGMA table_info(patients)")}
-            if "family_id" not in cols:
-                c.execute("ALTER TABLE patients RENAME TO legacy_patients")
-                if "docs" in tables:
-                    c.execute("ALTER TABLE docs RENAME TO legacy_docs")
-                logging.warning("Legacy single-family archive preserved as legacy_patients/legacy_docs; import only after assigning it to the correct family.")
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS patients(
-          id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
-          name TEXT NOT NULL COLLATE NOCASE, birth_date TEXT, UNIQUE(family_id,name));
-        CREATE TABLE IF NOT EXISTS docs(
-          id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
-          patient TEXT NOT NULL COLLATE NOCASE, name TEXT, kind TEXT, date TEXT,
-          remote TEXT, ocr_remote TEXT, text TEXT, keywords TEXT, analysis TEXT, digest TEXT, added TEXT,
-          UNIQUE(family_id,patient,digest));
-        CREATE INDEX IF NOT EXISTS docs_family_patient ON docs(family_id,patient,date);
-        CREATE TABLE IF NOT EXISTS pending_docs(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
-          name TEXT NOT NULL, digest TEXT NOT NULL, file_blob BLOB NOT NULL, text_enc BLOB NOT NULL,
-          analysis_enc BLOB NOT NULL, created TEXT NOT NULL, UNIQUE(family_id,digest));
-        CREATE INDEX IF NOT EXISTS pending_docs_family_created ON pending_docs(family_id,created);
-        """)
-        patient_cols={row["name"] for row in c.execute("PRAGMA table_info(patients)")}
-        if "birth_date" not in patient_cols:
-            c.execute("ALTER TABLE patients ADD COLUMN birth_date TEXT")
-        if "aliases_enc" not in patient_cols:
-            c.execute("ALTER TABLE patients ADD COLUMN aliases_enc BLOB")
-        if "aliases_configured" not in patient_cols:
-            c.execute("ALTER TABLE patients ADD COLUMN aliases_configured INTEGER NOT NULL DEFAULT 0")
-        cols={row["name"] for row in c.execute("PRAGMA table_info(docs)")}
-        if "analysis" not in cols:
-            c.execute("ALTER TABLE docs ADD COLUMN analysis TEXT")
+    # Wrap the whole legacy migration in ONE explicit transaction acquired
+    # before any schema inspection or DDL. sqlite3's connection context manager
+    # does not begin a transaction for DDL in this runtime, and executescript()
+    # commits any pending transaction before running its statements, so neither
+    # can be relied on for atomic rollback. Every schema change below shares a
+    # single BEGIN IMMEDIATE scope and is rolled back on any failure, which
+    # preserves the original legacy tables and their contents.
+    c = connect()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            tables = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "patients" in tables:
+                cols = {r["name"] for r in c.execute("PRAGMA table_info(patients)")}
+                if "family_id" not in cols:
+                    c.execute("ALTER TABLE patients RENAME TO legacy_patients")
+                    if "docs" in tables:
+                        c.execute("ALTER TABLE docs RENAME TO legacy_docs")
+                    logging.warning("Legacy single-family archive preserved as legacy_patients/legacy_docs; import only after assigning it to the correct family.")
+            c.execute("""
+            CREATE TABLE IF NOT EXISTS patients(
+              id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+              name TEXT NOT NULL COLLATE NOCASE, birth_date TEXT, UNIQUE(family_id,name));
+            """)
+            c.execute("""
+            CREATE TABLE IF NOT EXISTS docs(
+              id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+              patient TEXT NOT NULL COLLATE NOCASE, name TEXT, kind TEXT, date TEXT,
+              remote TEXT, ocr_remote TEXT, text TEXT, keywords TEXT, analysis TEXT, digest TEXT, added TEXT,
+              UNIQUE(family_id,patient,digest));
+            """)
+            c.execute("CREATE INDEX IF NOT EXISTS docs_family_patient ON docs(family_id,patient,date)")
+            c.execute("""
+            CREATE TABLE IF NOT EXISTS pending_docs(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+              name TEXT NOT NULL, digest TEXT NOT NULL, file_blob BLOB NOT NULL, text_enc BLOB NOT NULL,
+              analysis_enc BLOB NOT NULL, created TEXT NOT NULL, UNIQUE(family_id,digest));
+            """)
+            c.execute("CREATE INDEX IF NOT EXISTS pending_docs_family_created ON pending_docs(family_id,created)")
+            patient_cols = {row["name"] for row in c.execute("PRAGMA table_info(patients)")}
+            if "birth_date" not in patient_cols:
+                c.execute("ALTER TABLE patients ADD COLUMN birth_date TEXT")
+            if "aliases_enc" not in patient_cols:
+                c.execute("ALTER TABLE patients ADD COLUMN aliases_enc BLOB")
+            if "aliases_configured" not in patient_cols:
+                c.execute("ALTER TABLE patients ADD COLUMN aliases_configured INTEGER NOT NULL DEFAULT 0")
+            cols = {row["name"] for row in c.execute("PRAGMA table_info(docs)")}
+            if "analysis" not in cols:
+                c.execute("ALTER TABLE docs ADD COLUMN analysis TEXT")
+        except BaseException:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        else:
+            c.execute("COMMIT")
+    finally:
+        c.close()
 init()
 
 def _clean_aliases(name, aliases):

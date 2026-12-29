@@ -7,11 +7,19 @@ from cryptography.fernet import Fernet, InvalidToken
 DB_PATH = Path(os.getenv("DB_PATH", "data/archive.sqlite3"))
 FERNET_KEY = os.getenv("FERNET_KEY", "").strip()
 
+# Explicit finite SQLite busy timeout (milliseconds) applied to every
+# connection returned by connect(). Kept finite and explicit so lock
+# contention fails loudly within a bounded window instead of livelocking.
+# WAL is intentionally NOT enabled here; it has operational implications
+# and must be evaluated separately.
+BUSY_TIMEOUT_MS = 15000
+
 def connect():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(DB_PATH)
+    c = sqlite3.connect(str(DB_PATH), timeout=BUSY_TIMEOUT_MS / 1000.0)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
+    c.execute("PRAGMA busy_timeout=%d" % int(BUSY_TIMEOUT_MS))
     return c
 
 def cipher():
