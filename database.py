@@ -276,6 +276,10 @@ def search(fid,p,query="",limit=10):
             out.append(d)
     if terms:
         out.sort(key=lambda d:(d["_search_score"],d.get("added") or ""),reverse=True)
+    # None is reserved for explicit full-history workflows that need every patient document.
+    # Existing callers retain the historical 1..1000 bounded behavior.
+    if limit is None:
+        return out
     return out[:max(1,min(int(limit),1000))]
 
 

@@ -5,7 +5,10 @@
   "type": "module",
   "scripts": {
     "build": "tsc -b && vite build",
-    "dev": "vite --host 0.0.0.0"
+    "dev": "vite --host 0.0.0.0",
+    "typecheck": "tsc -b",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/lab-series-utils.test.js",
+    "test:watch": "node --test dist-test/lab-series-utils.test.js"
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",

@@ -1,0 +1,22 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "module": "node16",
+    "moduleResolution": "node16",
+    "target": "ES2022",
+    "esModuleInterop": true,
+    "allowImportingTsExtensions": false,
+    "outDir": "./dist-test",
+    "rootDir": "./src",
+    "types": [],
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": [
+    "src/lab-series-utils.ts",
+    "src/lab-series-utils.test.ts",
+    "src/test-shim.d.ts"
+  ],
+  "exclude": []
+}

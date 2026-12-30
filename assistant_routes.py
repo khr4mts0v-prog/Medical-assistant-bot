@@ -21,6 +21,7 @@ import database as db
 import tenancy
 from ai_provider import answer_archive_question, chat_completion, provider_config, sanitize_model_text, CLINICAL_RESPONSE_POLICY
 import patient_memory
+import lab_series
 import ai_interaction_log
 import ai_trace_log
 from document_references import discover_referenced_documents
@@ -2098,6 +2099,68 @@ def install_assistant_routes(app, current_user, family_guard):
         if patient not in db.patients(family_id):
             raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
         return JSONResponse(patient_memory.get_snapshot(family_id, patient))
+
+    @app.get("/api/lab-series")
+    def lab_series_api(family_id: int, patient: str, from_date: str = __import__("fastapi").Query("", alias="from"), to_date: str = __import__("fastapi").Query("", alias="to"),
+                       markers: str = "", analyte: str = "", unit: str = "", uid: int = __import__("fastapi").Depends(current_user)):
+        """Return chart UI data, strictly scoped to one authorized patient."""
+        from datetime import datetime, timezone
+        families = tenancy.families_for_user(uid)
+        if int(family_id) not in {int(f["id"]) for f in families}:
+            raise HTTPException(403, "Нет доступа к этому семейному архиву")
+        family_guard(family_id, uid)
+        if patient not in db.patients(family_id):
+            raise HTTPException(400, "Выбранный пациент не найден в этом архиве")
+        for label, value in (("from", from_date), ("to", to_date)):
+            if value:
+                try:
+                    datetime.strptime(value, "%Y-%m-%d")
+                except ValueError:
+                    raise HTTPException(400, f"Некорректная дата {label}; ожидается ГГГГ-ММ-ДД")
+        rows = db.search(family_id, patient, "", limit=None)
+        groups = lab_series.build_lab_series(rows, analyte=analyte or None, unit=unit or None)
+        requested = {x.strip().casefold() for x in markers.split(",") if x.strip()}
+        output = []
+        for group in groups:
+            name = str(group.get("analyte_display") or group.get("analyte") or "Показатель")
+            if requested and name.casefold() not in requested and str(group.get("analyte") or "").casefold() not in requested:
+                continue
+            points = []
+            kinds = set()
+            for item in group.get("series") or []:
+                raw_date = str(item.get("date") or "").strip()
+                iso_date = ""
+                for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y.%m.%d"):
+                    try:
+                        iso_date = datetime.strptime(raw_date[:10], fmt).date().isoformat()
+                        break
+                    except ValueError:
+                        pass
+                if not iso_date or (from_date and iso_date < from_date) or (to_date and iso_date > to_date):
+                    continue
+                source = item.get("source") or {}
+                kind_text = str(source.get("kind") or "").casefold()
+                if any(token in kind_text for token in ("моч", "urine", "урин")):
+                    kinds.add("urine")
+                elif any(token in kind_text for token in ("кров", "blood", "гемат")):
+                    kinds.add("blood")
+                doc_id = int(item.get("document_id") or 0)
+                points.append({"date": iso_date, "value": str(item.get("value") or ""),
+                    "numeric": item.get("numeric"), "unit": str(item.get("unit") or group.get("unit") or ""),
+                    "source": {"document_id": doc_id, "name": str(source.get("name") or "Документ"),
+                        "date": str(source.get("date") or raw_date),
+                        "url": f"/families/{int(family_id)}/documents/{doc_id}/edit"},
+                    "page": item.get("page"), "source_line": item.get("source_line")})
+            if points:
+                output.append({"name": name, "unit": str(group.get("unit") or ""),
+                    "kind": next(iter(kinds)) if len(kinds) == 1 else None, "points": points})
+        return JSONResponse({"schema_version": 1, "family_id": int(family_id), "patient": patient,
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"), "series": output,
+            "analyte_keys": lab_series.list_analytes(rows),
+            "analytes": lab_series.build_lab_series(rows, analyte=analyte or None, unit=unit or None),
+            "limitations": ["Показаны числовые результаты, извлечённые из документов; сверяйте их с оригиналами.",
+                "Качественные результаты пока не отображаются на числовых графиках.",
+                "В график включены все документы пациента, доступные в архиве."]})
 
     @app.get("/assistant", response_class=HTMLResponse)
     def assistant_page(family_id: int | None = None, patient: str = "", uid: int = __import__("fastapi").Depends(current_user)):
