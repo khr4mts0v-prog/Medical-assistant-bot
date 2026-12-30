@@ -396,6 +396,29 @@ class PatientMemoryHtmlRouteTests(unittest.TestCase):
         webapp.app.dependency_overrides.clear()
         webapp.app.dependency_overrides.update(self.original_overrides)
 
+    def test_manual_memory_html_form_submits_hidden_family_and_patient_fields(self):
+        with (
+            patch.object(assistant_routes.tenancy, "families_for_user", return_value=[{"id": 1}]),
+            patch.object(assistant_routes.db, "patients", return_value=["Саша"]),
+            patch.object(webapp, "is_demo_user", return_value=False),
+            patch.object(assistant_routes.tenancy, "role_for_user", return_value="owner"),
+            patch.object(assistant_routes.tenancy, "get_family", return_value={"id": 1}),
+            patch.object(assistant_routes.patient_memory, "get_snapshot", return_value={"manual_facts": [], "pending_proposals": [], "profile": {}, "documents": [], "lab_results": [], "diagnoses_mentioned": [], "medications_mentioned": [], "limitations": [], "document_count": 0}),
+            patch.object(assistant_routes.patient_memory, "get_manual_facts", return_value=[]),
+            patch.object(assistant_routes.patient_memory, "add_manual_fact") as add_fact,
+        ):
+            page = self.client.get("/patient-memory?family_id=1&patient=%D0%A1%D0%B0%D1%88%D0%B0")
+            self.assertEqual(page.status_code, 200, page.text)
+            self.assertIn('name="family_id" value="1"', page.text)
+            self.assertIn('name="patient" value="Саша"', page.text)
+            response = self.client.post("/patient-memory/manual/add", data={
+                "family_id": "1", "patient": "Саша", "category": "note",
+                "fact_date": "", "text": "Проверка ручного добавления через HTML-форму",
+            }, follow_redirects=False)
+        self.assertEqual(response.status_code, 303, response.text)
+        self.assertIn("family_id=1", response.headers["location"])
+        add_fact.assert_called_once_with(1, "Саша", "Проверка ручного добавления через HTML-форму", "note", "", 123)
+
     def test_html_edit_valid_form_returns_303_and_calls_save_edit_with_expected_values(self):
         with _patch_patient_memory_access(), patch.object(assistant_routes.patient_memory, "save_edit") as save_edit:
             response = self.client.post("/patient-memory/edit",

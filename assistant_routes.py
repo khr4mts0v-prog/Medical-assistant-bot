@@ -707,6 +707,24 @@ def _extract_explicit_allergy_fact(question):
     return {"memory_key": "allergy", "category": "note", "text": "Аллергия: " + allergen}
 
 
+def _extract_birth_fact(question):
+    """Keep a clearly commanded birth-history statement intact as one reviewable note."""
+    q = " ".join(str(question or "").split())
+    normalized = q.casefold().replace("ё", "е")
+    if not re.search(r"\b(?:запиши|сохрани|добавь|внеси)\b", normalized):
+        return None
+    if not re.search(r"\b(?:родил\w*|рождени\w*|родился|родилась)\b", normalized):
+        return None
+    # Preserve the user's complete birth statement (including gestational age,
+    # date/time, weight in grams, length and Apgar) rather than extracting only
+    # the height/weight patterns understood by the measurement parser.
+    match = re.search(r"\b(?:что\s+)?((?:[А-ЯЁа-яё]+\s+)?(?:родил\w*|родился|родилась).+)$", q, re.I)
+    statement = match.group(1).strip(" .;,") if match else q
+    if not statement or len(statement) > 1500:
+        return None
+    return {"memory_key": "note", "category": "note", "text": "Сведения о рождении: " + statement}
+
+
 def _extract_memory_measurements(question):
     """Extract plausible height/weight statements for a confirmation proposal, never an automatic write."""
     q = " ".join(str(question or "").casefold().replace("ё", "е").split())
@@ -1674,7 +1692,7 @@ def install_assistant_routes(app, current_user, family_guard):
             return content + '</div>'
 
         manual_html = '<section class="card"><h2>Ручные факты и заметки</h2><p class="muted">Эти записи введены пользователем, а не извлечены из медицинского документа. Ассистент будет видеть их именно с этой пометкой.</p>'
-        manual_html += '<form method="post" action="/patient-memory/manual/add"><label>Тип записи</label><select name="category"><option value="note">Заметка</option><option value="diagnosis">Диагноз/состояние</option><option value="medication">Лекарство/назначение</option><option value="lab_result">Лабораторный результат</option><option value="symptom">Симптом</option></select><label>Дата факта (необязательно; ГГГГ-ММ-ДД или ДД.ММ.ГГГГ)</label><input name="fact_date" maxlength="40"><label>Текст</label><textarea name="text" rows="3" maxlength="2000" required placeholder="Например: со слов пациента, препарат отменён 12.10.2026"></textarea><button type="submit">Добавить ручную запись</button></form>'
+        manual_html += '<form method="post" action="/patient-memory/manual/add"><input type="hidden" name="family_id" value="' + str(fid) + '"><input type="hidden" name="patient" value="' + html.escape(patient, quote=True) + '"><label>Тип записи</label><select name="category"><option value="note">Заметка</option><option value="diagnosis">Диагноз/состояние</option><option value="medication">Лекарство/назначение</option><option value="lab_result">Лабораторный результат</option><option value="symptom">Симптом</option></select><label>Дата факта (необязательно; ГГГГ-ММ-ДД или ДД.ММ.ГГГГ)</label><input name="fact_date" maxlength="40"><label>Текст</label><textarea name="text" rows="3" maxlength="2000" required placeholder="Например: со слов пациента, препарат отменён 12.10.2026"></textarea><button type="submit">Добавить ручную запись</button></form>'
         manual_html += ''.join(manual_fact_card(item) for item in manual_facts) if manual_facts else '<p class="muted">Ручных записей пока нет.</p>'
         manual_html += '</section>'
 
@@ -2355,6 +2373,7 @@ def install_assistant_routes(app, current_user, family_guard):
         scoped_people = [forced_patient] if forced_patient else (mentioned or people)
         explicit_memory_command = _looks_like_explicit_memory_command(query)
         explicit_measurements = _extract_memory_measurements(query)
+        explicit_birth_fact = _extract_birth_fact(query)
         explicit_allergy = _extract_explicit_allergy_fact(query)
         if explicit_allergy:
             allergy_patient = forced_patient or (mentioned[0] if len(mentioned) == 1 else None)
@@ -2381,7 +2400,7 @@ def install_assistant_routes(app, current_user, family_guard):
             return JSONResponse({"mode":"memory_update", "answer":answer,
                 "documents":[], "missing_documents":[], "limitations":[],
                 "data_completeness":"general", "memory_proposals":[proposal]})
-        if explicit_measurements and not forced_patient and len(mentioned) == 0:
+        if (explicit_measurements or explicit_birth_fact) and not forced_patient and len(mentioned) == 0:
             # Never guess which family member owns a user-entered measurement.
             if followup and len(previous_turn_people) == 1:
                 mentioned = list(previous_turn_people)
@@ -2399,7 +2418,7 @@ def install_assistant_routes(app, current_user, family_guard):
                     "data_completeness":"insufficient", "memory_proposals":[]})
         # A clear measurement statement is handled locally as a pending proposal,
         # not sent to an external model and never written without user confirmation.
-        if explicit_measurements and (explicit_memory_command or not _looks_like_hypothetical_measurement(query)):
+        if (explicit_measurements or explicit_birth_fact) and (explicit_memory_command or not _looks_like_hypothetical_measurement(query)):
             if len(mentioned) != 1:
                 ai_trace_log.emit(trace_id, "patient.memory_target_ambiguous",
                     scoped_patient_count=len(scoped_people), model_called=False)
@@ -2409,7 +2428,8 @@ def install_assistant_routes(app, current_user, family_guard):
                     "documents":[], "missing_documents":[], "limitations":[],
                     "data_completeness":"insufficient", "memory_proposals":[]})
             direct_proposals = []
-            for measurement in explicit_measurements:
+            direct_facts = ([explicit_birth_fact] if explicit_birth_fact else explicit_measurements)
+            for measurement in direct_facts:
                 try:
                     if not patient_memory.should_propose_measurement(
                         fid, mentioned[0], measurement["memory_key"], measurement["text"]

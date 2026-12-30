@@ -151,7 +151,7 @@ def ensure_demo_family(user_id, max_active=50):
         active = c.execute("SELECT COUNT(*) AS n FROM demo_tenants WHERE expires_at > datetime('now')").fetchone()["n"]
         if int(active) >= max(1, int(max_active)):
             raise RuntimeError("Демо-режим временно достиг лимита активных архивов. Попробуйте позже.")
-        cur = c.execute("INSERT INTO families(name,owner_telegram_id) VALUES(?,?)", ("Демо-архив", int(user_id)))
+        cur = c.execute("INSERT INTO families(name,owner_telegram_id) VALUES(?,?)", ("Семья", int(user_id)))
         fid = int(cur.lastrowid)
         c.execute("INSERT INTO family_members(family_id,telegram_id,role) VALUES(?,?,'owner')", (fid, int(user_id)))
         c.execute("INSERT INTO demo_tenants(family_id,expires_at) VALUES(?,datetime('now','+2 hours'))", (fid,))

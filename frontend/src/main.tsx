@@ -202,7 +202,7 @@ function HomeReactView({familyId,onNavigate,onAsk}: {familyId:number|null;onNavi
     {!busy && payload && <>
       <section className="home-react-section home-react-quick-query">
         <div className="home-react-section-heading"><div><div className="eyebrow">ИИ-АССИСТЕНТ</div><h2>Что нужно узнать?</h2><p className="muted">Спроси о документах, динамике анализов или медицинской истории.</p></div></div>
-        <form className="home-react-query-form" onSubmit={event=>{event.preventDefault();const query=quickQuery.trim();if(query)onAsk(query,payload.selected_family_id);}}>
+        <form className="home-react-query-form" onSubmit={event=>{event.preventDefault();const query=quickQuery.trim();if(query){setQuickQuery('');onAsk(query,payload.selected_family_id);}}}>
           <textarea aria-label="Вопрос ИИ-ассистенту" rows={2} maxLength={1200} value={quickQuery} onChange={event=>setQuickQuery(event.target.value)} placeholder="Например: сравни последние анализы крови" required />
           <button type="submit" disabled={!quickQuery.trim()}><Search size={17}/> Спросить ИИ</button>
         </form>

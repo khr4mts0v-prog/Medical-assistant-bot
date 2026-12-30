@@ -71,6 +71,18 @@ class ModelOutputSanitizationTests(unittest.TestCase):
         self.assertNotEqual(result["data_completeness"], "sufficient")
         completion.assert_called_once()
 
+    def test_explicit_birth_history_is_preserved_as_one_memory_fact(self):
+        statement = "Запиши в память: Саша родился на 32 неделе, вес 1850 г, рост 43 см, Апгар 6/7"
+        fact = assistant._extract_birth_fact(statement)
+        self.assertEqual(fact, {
+            "memory_key": "note",
+            "category": "note",
+            "text": "Сведения о рождении: Саша родился на 32 неделе, вес 1850 г, рост 43 см, Апгар 6/7",
+        })
+
+    def test_birth_history_without_explicit_save_command_is_not_extracted(self):
+        self.assertIsNone(assistant._extract_birth_fact("Саша родился на 32 неделе, вес 1850 г"))
+
     def test_explicit_memory_command_accepts_bare_height_and_approximate_weight(self):
         self.assertTrue(assistant._looks_like_explicit_memory_command("Запиши в память рост 170, вес ~97кг"))
         values = assistant._extract_memory_measurements("Запиши в память рост 170, вес ~97кг")
